@@ -1,0 +1,16 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3371,8 +3371,11 @@
+                 src0->op == GGML_OP_TRANSPOSE &&
+                 src0->data != NULL &&
+                 mm->data != NULL &&
+-                src0->data != mm->data &&
+-                mm->src[1]->data != mm->data &&
++                // the graph allocator may already have reused the un-transposed source for the output
++                ((const char *) mm->data + ggml_nbytes(mm) <= (const char *) src0->data ||
++                 (const char *) src0->data + ggml_nbytes(src0) <= (const char *) mm->data) &&
++                ((const char *) mm->data + ggml_nbytes(mm) <= (const char *) mm->src[1]->data ||
++                 (const char *) mm->src[1]->data + ggml_nbytes(mm->src[1]) <= (const char *) mm->data) &&
+                 src0->type == GGML_TYPE_F32 &&
+                 node->type == GGML_TYPE_F32 &&
+                 mm->src[1]->type == GGML_TYPE_F32 &&

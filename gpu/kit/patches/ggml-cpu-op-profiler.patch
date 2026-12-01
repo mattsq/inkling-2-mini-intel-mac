@@ -1,0 +1,118 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3160,6 +3160,93 @@
+     return 0;
+ }
+ 
++// ---- optional per-op wall-time profiler (local addition) -------------------------------------
++// GGML_CPU_PROFILE=1 times every graph node on thread 0 (compute plus the barrier, so the time
++// covers all threads) and prints, at exit, totals by op and weight type, then the top nodes by
++// name (layer numbers folded into '#').
++#define GGML_CPU_PROF_SLOTS 1024
++struct ggml_cpu_prof_entry { char key[112]; int64_t us; int64_t calls; int64_t bytes; };
++static struct ggml_cpu_prof_entry ggml_cpu_prof_fine[GGML_CPU_PROF_SLOTS];
++static struct ggml_cpu_prof_entry ggml_cpu_prof_coarse[GGML_CPU_PROF_SLOTS];
++static int     ggml_cpu_prof_state = -1; // -1 unknown, 0 off, 1 on
++static int64_t ggml_cpu_prof_graphs = 0;
++
++static void ggml_cpu_prof_print_tab(const struct ggml_cpu_prof_entry * tab, int max_rows, const char * title) {
++    static int idx[GGML_CPU_PROF_SLOTS];
++    int n = 0; int64_t total = 0;
++    for (int i = 0; i < GGML_CPU_PROF_SLOTS; i++) {
++        if (tab[i].calls) { idx[n++] = i; total += tab[i].us; }
++    }
++    for (int i = 1; i < n; i++) { // insertion sort by time, descending
++        int v = idx[i], j = i - 1;
++        while (j >= 0 && tab[idx[j]].us < tab[v].us) { idx[j + 1] = idx[j]; j--; }
++        idx[j + 1] = v;
++    }
++    fprintf(stderr, "\n==== GGML_CPU_PROFILE %s: %lld graphs, %.1f ms total ====\n", title, (long long) ggml_cpu_prof_graphs, total / 1000.0);
++    fprintf(stderr, "%9s %6s %9s %9s %8s  %s\n", "ms", "%", "calls", "us/call", "GB/s", "op / weight type / node");
++    for (int k = 0; k < n && k < max_rows; k++) {
++        const struct ggml_cpu_prof_entry * e = &tab[idx[k]];
++        fprintf(stderr, "%9.1f %6.2f %9lld %9.1f %8.2f  %s\n", e->us / 1000.0, total ? 100.0 * e->us / total : 0.0,
++                (long long) e->calls, (double) e->us / e->calls, e->us ? (double) e->bytes / e->us / 1000.0 : 0.0, e->key);
++    }
++}
++
++static void ggml_cpu_prof_print(void) {
++    ggml_cpu_prof_print_tab(ggml_cpu_prof_coarse, 60, "by op and weight type");
++    ggml_cpu_prof_print_tab(ggml_cpu_prof_fine,   60, "top nodes");
++}
++
++static inline bool ggml_cpu_prof_on(void) {
++    if (ggml_cpu_prof_state < 0) {
++        const char * v = getenv("GGML_CPU_PROFILE");
++        ggml_cpu_prof_state = (v && atoi(v) != 0) ? 1 : 0;
++        if (ggml_cpu_prof_state) { atexit(ggml_cpu_prof_print); }
++    }
++    return ggml_cpu_prof_state == 1;
++}
++
++static void ggml_cpu_prof_put(struct ggml_cpu_prof_entry * tab, const char * key, int64_t us, int64_t bytes) {
++    uint32_t h = 2166136261u;
++    for (const char * c = key; *c; c++) { h = (h ^ (uint8_t) *c) * 16777619u; }
++    for (int probe = 0; probe < GGML_CPU_PROF_SLOTS; probe++) {
++        struct ggml_cpu_prof_entry * e = &tab[(h + probe) % GGML_CPU_PROF_SLOTS];
++        if (e->calls == 0 || strcmp(e->key, key) == 0) {
++            if (e->calls == 0) { snprintf(e->key, sizeof(e->key), "%s", key); }
++            e->us += us; e->calls += 1; e->bytes += bytes;
++            return;
++        }
++    }
++}
++
++static void ggml_cpu_prof_add(const struct ggml_tensor * node, int64_t us) {
++    // node name up to the first " (", with digit runs folded into '#'
++    char name[64]; int j = 0;
++    for (const char * c = node->name; *c && j < (int) sizeof(name) - 1; c++) {
++        if (c[0] == ' ' && c[1] == '(') { break; }
++        if (*c >= '0' && *c <= '9') {
++            if (j == 0 || name[j - 1] != '#') { name[j++] = '#'; }
++            continue;
++        }
++        name[j++] = *c;
++    }
++    name[j] = 0;
++    const struct ggml_tensor * w = node->src[0];
++    const bool is_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && w;
++    int64_t bytes = 0;
++    if (is_mm) { // weight bytes touched: whole src0 for MUL_MAT, the used experts for MUL_MAT_ID
++        bytes = (int64_t) ggml_nbytes(w);
++        if (node->op == GGML_OP_MUL_MAT_ID && w->ne[2] > 0 && node->src[2]) {
++            bytes = bytes / w->ne[2] * node->src[2]->ne[0];
++        }
++    }
++    char key[112];
++    snprintf(key, sizeof(key), "%s / %s", ggml_op_desc(node), is_mm ? ggml_type_name(w->type) : "-");
++    ggml_cpu_prof_put(ggml_cpu_prof_coarse, key, us, bytes);
++    snprintf(key, sizeof(key), "%s / %s / %s", ggml_op_desc(node), is_mm ? ggml_type_name(w->type) : "-", name[0] ? name : "?");
++    ggml_cpu_prof_put(ggml_cpu_prof_fine, key, us, bytes);
++}
++// ---------------------------------------------------------------------------------------------
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3202,6 +3289,8 @@
+ 
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
++        const bool    prof    = state->ith == 0 && ggml_cpu_prof_on();
++        const int64_t prof_t0 = prof ? ggml_time_us() : 0;
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+         if (n_fused > 0) {
+             node_n += n_fused;
+@@ -3218,6 +3307,12 @@
+         if (node_n + 1 < cgraph->n_nodes) {
+             ggml_barrier(state->threadpool);
+         }
++        if (prof) {
++            ggml_cpu_prof_add(node, ggml_time_us() - prof_t0);
++        }
++    }
++    if (state->ith == 0 && ggml_cpu_prof_state == 1) {
++        ggml_cpu_prof_graphs++;
+     }
+ 
+ #ifdef GGML_USE_OPENMP

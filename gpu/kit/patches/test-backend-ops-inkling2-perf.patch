@@ -1,0 +1,36 @@
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14395,6 +14395,33 @@
+         }
+     }
+ 
++    // local addition: Inkling 2 Mini shapes (hidden 2304, 24 heads x 128, 128 experts with ffn 1152, 8 used)
++    {
++        const ggml_type F32 = GGML_TYPE_F32;
++        for (ggml_type t : {GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
++            test_cases.emplace_back(new test_mul_mat_id(t, F32, 128, 8, true,  2304, 1, 2304));      // experts gate_up
++            if (t != GGML_TYPE_Q4_K) {
++                test_cases.emplace_back(new test_mul_mat_id(t, F32, 128, 8, false, 2304, 1, 1152));  // experts down
++            }
++        }
++        for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K}) {
++            test_cases.emplace_back(new test_mul_mat(t, F32, 3072, 1, 2304, {1, 1}, {1, 1}));        // attn q, gate
++            test_cases.emplace_back(new test_mul_mat(t, F32, 1024, 1, 2304, {1, 1}, {1, 1}));        // attn k, v
++            test_cases.emplace_back(new test_mul_mat(t, F32, 2304, 1, 3072, {1, 1}, {1, 1}));        // attn output
++        }
++        for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K}) {
++            test_cases.emplace_back(new test_mul_mat(t, F32, 201024, 1, 2304, {1, 1}, {1, 1}));      // output head
++        }
++        for (ggml_type t : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
++            test_cases.emplace_back(new test_mul_mat(t, F32, 64, 1, 4608, {1, 1}, {1, 1}));          // loop *_down
++            test_cases.emplace_back(new test_mul_mat(t, F32, 2304, 1, 64, {1, 1}, {1, 1}));          // loop *_gain, *_forget
++        }
++        // prompt-sized batches
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, F32, 128, 8, true,  2304, 512, 2304));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, F32, 128, 8, false, 2304, 512, 1152));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, F32, 3072, 512, 2304, {1, 1}, {1, 1}));
++    }
++
+     // prompt-sized MoE: gate/up (broadcast src1) and down, many experts with few tokens each
+     for (int bs : {512, 2048}) {
+         for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {

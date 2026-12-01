@@ -1,0 +1,17 @@
+--- a/tools/llama-bench/llama-bench.cpp	2026-11-21 16:59:47.465215388 +1100
++++ b/tools/llama-bench/llama-bench.cpp	2026-11-21 16:59:47.466855745 +1100
+@@ -1319,6 +1319,14 @@
+         cparams.op_offload      = !no_op_offload;
+         cparams.swa_full        = false;
+ 
++        // MoE cache of the experts kept in host memory (see --moe-cache-mib in llama-server), for benchmarking it
++        if (const char * v = getenv("LLAMA_BENCH_MOE_CACHE_MIB"); v != nullptr && *v != '\0') {
++            cparams.moe_cache_size = (size_t) std::max(0LL, atoll(v)) * 1024 * 1024;
++        }
++        if (const char * v = getenv("LLAMA_BENCH_MOE_CACHE_CPU_SHARE"); v != nullptr && *v != '\0') {
++            cparams.moe_cache_cpu_share = std::min(1.0f, std::max(0.0f, (float) atof(v)));
++        }
++
+         return cparams;
+     }
+ };

@@ -1,0 +1,15 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+@@ -829,7 +829,11 @@
+         case GGML_OP_ROPE_BACK:
+             return op->ne[2];
+         default:
+-            return ggml_nrows(op);
++            // local change: only matrix multiplications are worth moving to the GPU for their weights. For other
++            // ops the row count is not the batch size (Inkling 2 repeats and concatenates weight-sized tensors
++            // and convolves 2304 channels per token), so counting rows sent tiny per-token ops to the GPU and
++            // split every generated token into ~49 graphs.
++            return 0;
+     }
+ }
+ 

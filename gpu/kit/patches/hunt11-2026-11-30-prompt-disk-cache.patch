@@ -1,0 +1,190 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 034a7ca..8f82d8e 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1570,6 +1570,9 @@ private:
+             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
+ 
+             slot.callback_on_release = [this](int id_slot) {
++                if (const server_slot * s = get_slot_by_id(id_slot)) {
++                    prompt_disk_save(*s);
++                }
+                 queue_tasks.pop_deferred_task(id_slot);
+             };
+ 
+@@ -1646,6 +1649,8 @@ private:
+             SRV_TRC("%s", "context checkpoints disabled\n");
+         }
+ 
++        prompt_disk_load();
++
+         if (!params_base.model_alias.empty()) {
+             // backward compat: use first alias as model name
+             model_name = *params_base.model_alias.begin();
+@@ -2953,6 +2958,166 @@ private:
+         return n_read;
+     }
+ 
++    // write the slot (tokens, llama state, context checkpoints, draft state) to filepath, like the slot save action; throws on failure
++    size_t slot_save_file(const server_slot & slot, const std::string & filepath) const {
++        const std::vector<char> packed = slot.prompt.tokens.serialize();
++        GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
++        const size_t nwrite = llama_state_seq_save_file(
++            ctx_tgt, filepath.c_str(), slot.id,
++            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
++        size_t nwrite_ckpt = 0;
++        size_t nwrite_dft  = 0;
++        if (nwrite == 0 || !save_slot_checkpoints(filepath, slot, nwrite_ckpt) || !save_slot_draft(filepath, slot, nwrite_dft)) {
++            throw std::runtime_error("incomplete slot file");
++        }
++        return nwrite + nwrite_ckpt + nwrite_dft;
++    }
++
++    // read a file written by slot_save_file into the slot, like the slot restore action; throws on failure
++    void slot_load_file(server_slot & slot, const std::string & filepath) {
++        size_t n_packed = 0;
++        llama_tokens packed;
++        size_t nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
++        if (nread != 0) {
++            packed.resize(std::max<size_t>(1, n_packed));
++            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
++        }
++        if (nread == 0) {
++            throw std::runtime_error("no space in the KV cache or not a slot file");
++        }
++        packed.resize(n_packed);
++
++        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
++        if (restored.size() > (size_t) slot.n_ctx || !restored.validate(ctx_tgt)) {
++            slot.prompt_clear();
++            throw std::runtime_error("the saved prompt does not fit this slot");
++        }
++        slot.prompt.clear();
++        slot.prompt.tokens = std::move(restored);
++
++        const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
++        load_slot_draft(filepath, nread + nread_ckpt, slot);
++    }
++
++    // prompt disk cache (LLAMA_PROMPT_DISK_CACHE=dir): a prompt of PROMPT_DISK_MIN..MAX tokens is saved once per shared start (the
++    // tokens before its first checkpoint at PROMPT_DISK_MIN_CKPT or later), and the newest files are put in the RAM prompt cache at
++    // startup, so a shared start (for example an agent's system prompt and tools) is kept across server restarts
++    static constexpr size_t PROMPT_DISK_KEEP       = 4;
++    static constexpr size_t PROMPT_DISK_LOAD       = 2;
++    static constexpr int    PROMPT_DISK_MIN        = 2048;
++    static constexpr int    PROMPT_DISK_MAX        = 12288; // the RAM cache reuses a prompt only if >= 25% of it is shared
++    static constexpr int    PROMPT_DISK_MIN_CKPT   = 1024;
++
++    std::string prompt_disk_dir;
++
++    // newest first
++    std::vector<std::filesystem::path> prompt_disk_files() const {
++        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
++        std::error_code ec;
++        for (const auto & e : std::filesystem::directory_iterator(prompt_disk_dir, ec)) {
++            const auto name = e.path().filename().string();
++            if (e.is_regular_file(ec) && name.rfind("prompt-", 0) == 0 && e.path().extension() == ".bin") {
++                files.emplace_back(std::filesystem::last_write_time(e.path(), ec), e.path());
++            }
++        }
++        std::sort(files.begin(), files.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
++        std::vector<std::filesystem::path> res;
++        res.reserve(files.size());
++        for (const auto & f : files) {
++            res.push_back(f.second);
++        }
++        return res;
++    }
++
++    void prompt_disk_load() {
++        const char * env = getenv("LLAMA_PROMPT_DISK_CACHE");
++        if (env == nullptr || *env == '\0') {
++            return;
++        }
++        if (!prompt_cache || slots.empty()) {
++            SRV_WRN("%s", "prompt disk cache: needs the RAM prompt cache (--cache-ram), off\n");
++            return;
++        }
++        // one folder per model file and KV cache type, so a state is only read back by the model that wrote it
++        const std::string model = std::filesystem::path(params_base.model.path).stem().string();
++        const std::string sub   = string_format("%s-%s-%s", model.c_str(), ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v));
++        std::error_code ec;
++        std::filesystem::create_directories(std::filesystem::path(env) / sub, ec);
++        if (ec) {
++            SRV_WRN("prompt disk cache: cannot create '%s/%s': %s, off\n", env, sub.c_str(), ec.message().c_str());
++            return;
++        }
++        prompt_disk_dir = (std::filesystem::path(env) / sub).string();
++
++        const int64_t t_start = ggml_time_us();
++        const auto files = prompt_disk_files();
++        auto & slot = slots[0];
++        int n_loaded = 0;
++        for (size_t i = 0; i < files.size() && i < PROMPT_DISK_LOAD; ++i) {
++            try {
++                slot_load_file(slot, files[i].string());
++                if (slot.prompt_save(*prompt_cache)) {
++                    n_loaded++;
++                }
++            } catch (const std::exception & e) {
++                SRV_WRN("prompt disk cache: cannot load '%s': %s\n", files[i].c_str(), e.what());
++            }
++            slot.prompt_clear();
++        }
++        prompt_cache->update();
++        SRV_INF("prompt disk cache: '%s', %zu files, %d loaded in %.1f s\n", prompt_disk_dir.c_str(), files.size(), n_loaded, (ggml_time_us() - t_start) / 1e6);
++    }
++
++    void prompt_disk_save(const server_slot & slot) {
++        const int n_tokens = slot.prompt.n_tokens();
++        if (prompt_disk_dir.empty() || n_tokens < PROMPT_DISK_MIN || n_tokens > PROMPT_DISK_MAX) {
++            return;
++        }
++        int64_t n_key = 0;
++        for (const auto & ckpt : slot.prompt.checkpoints) {
++            if (ckpt->n_tokens >= PROMPT_DISK_MIN_CKPT) {
++                n_key = ckpt->n_tokens;
++                break;
++            }
++        }
++        if (n_key == 0) {
++            return;
++        }
++        // FNV-1a of the shared start; prompts with media are not saved
++        const llama_tokens tokens = slot.prompt.tokens.get_text_tokens();
++        uint64_t hash = 1469598103934665603ull;
++        for (size_t i = 0; i < tokens.size(); ++i) {
++            if (tokens[i] == LLAMA_TOKEN_NULL) {
++                return;
++            }
++            if ((int64_t) i < n_key) {
++                hash = (hash ^ (uint32_t) tokens[i]) * 1099511628211ull;
++            }
++        }
++        const auto path = std::filesystem::path(prompt_disk_dir) / string_format("prompt-%016" PRIx64 ".bin", hash);
++        std::error_code ec;
++        if (std::filesystem::exists(path, ec)) {
++            std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec); // mark it as recently used
++            return;
++        }
++        const int64_t t_start = ggml_time_us();
++        const std::string tmp = path.string() + ".tmp";
++        try {
++            const size_t n_bytes = slot_save_file(slot, tmp);
++            std::filesystem::rename(tmp, path);
++            SLT_INF(slot, "prompt disk cache: saved %d tokens (shared start %" PRId64 ") to '%s', %.0f MiB in %.1f s\n",
++                    n_tokens, n_key, path.c_str(), n_bytes / 1048576.0, (ggml_time_us() - t_start) / 1e6);
++        } catch (const std::exception & e) {
++            std::filesystem::remove(tmp, ec);
++            SLT_WRN(slot, "prompt disk cache: cannot save '%s': %s\n", path.c_str(), e.what());
++            return;
++        }
++        const auto files = prompt_disk_files();
++        for (size_t i = PROMPT_DISK_KEEP; i < files.size(); ++i) {
++            std::filesystem::remove(files[i], ec);
++        }
++    }
++
+     // returns false to decline the task, it is offered again after the decode is done
+     bool process_single_task(server_task && task, bool is_yielding) {
+         // while yielding, an encode / decode is running and only reading the server state is safe

@@ -1,0 +1,678 @@
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -815,8 +815,10 @@
+     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
+ 
+     // distance from the token to the cell, extent for the empty, future and more distant cells
+-    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
+-    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
++    ggml_tensor * self_rel_pos       = nullptr; // I32 [n_kv,     n_batch]
++    ggml_tensor * self_rel_pos_swa   = nullptr; // I32 [n_kv_swa, n_batch]
++    ggml_tensor * self_pos_table     = nullptr; // I32 [n_kv + n_tps,     n_stream]
++    ggml_tensor * self_pos_table_swa = nullptr; // I32 [n_kv_swa + n_tps, n_stream]
+ 
+     // [base, swa] device copies, made once per graph
+     ggml_tensor * self_rel_pos_dev[2] = { nullptr, nullptr };
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1469,8 +1469,12 @@
+         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+     }
+ 
+-    if (self_rel_pos->buffer) {
++    if (self_rel_pos && self_rel_pos->buffer) {
+         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
++    }
++
++    if (self_pos_table && self_pos_table->buffer) {
++        attn_ctx->get_base()->set_input_pos_table(self_pos_table, ubatch);
+     }
+ 
+     // swa tensors may not be allocated if there are no SWA attention layers
+@@ -1483,10 +1487,14 @@
+         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
+     }
+ 
+-    if (self_rel_pos_swa->buffer) {
++    if (self_rel_pos_swa && self_rel_pos_swa->buffer) {
+         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+     }
+ 
++    if (self_pos_table_swa && self_pos_table_swa->buffer) {
++        attn_ctx->get_swa()->set_input_pos_table(self_pos_table_swa, ubatch);
++    }
++
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+     if (inp_rs->s_copy) {
+@@ -1518,9 +1526,18 @@
+ 
+     res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
+ 
+-    res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+-    res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
++    if (self_rel_pos) {
++        res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
++        res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
++    }
+ 
++    if (self_pos_table) {
++        const int64_t n_stream_full = inp_attn->self_attn_mask.raw ? inp_attn->self_attn_mask.raw->ne[3] : 1;
++        const int64_t n_tps_full    = params.ubatch.n_tokens / n_stream_full;
++        res &= self_pos_table->ne[0] == (int64_t) attn_ctx->get_base()->get_n_kv() + n_tps_full;
++        res &= self_pos_table->ne[1] == n_stream_full;
++    }
++
+     // swa tensors may not be allocated if there are no SWA attention layers
+     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+         res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
+@@ -1528,12 +1545,16 @@
+ 
+     res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams);
+ 
+-    res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+-    res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
++    if (self_rel_pos_swa) {
++        res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
++        res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
++    }
+ 
+-    if (banded) {
+-        res &= attn_ctx->get_base()->get_n_kv_pos_contiguous() == n_kv_banded[0];
+-        res &= attn_ctx->get_swa()->get_n_kv_pos_contiguous()  == n_kv_banded[1];
++    if (self_pos_table_swa) {
++        const int64_t n_stream_swa = inp_attn->self_attn_mask_swa.raw ? inp_attn->self_attn_mask_swa.raw->ne[3] : 1;
++        const int64_t n_tps_swa    = params.ubatch.n_tokens / n_stream_swa;
++        res &= self_pos_table_swa->ne[0] == (int64_t) attn_ctx->get_swa()->get_n_kv() + n_tps_swa;
++        res &= self_pos_table_swa->ne[1] == n_stream_swa;
+     }
+ 
+     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+@@ -2739,6 +2760,16 @@
+                     GGML_ASSERT(has_gate);
+                     const float beta = hparams.situ_beta;
+                     const float lb   = hparams.situ_linear_beta;
++
++                    ggml_backend_dev_t dev_il = il >= 0 ? model.dev_layer(il) : nullptr;
++                    if (dev_il && ggml_backend_dev_type(dev_il) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                        if (!ggml_is_contiguous(cur)) {
++                            cur = ggml_cont(ctx0, cur);
++                        }
++                        if (lb > 0.0f && !ggml_is_contiguous(up)) {
++                            up = ggml_cont(ctx0, up);
++                        }
++                    }
+ 
+                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+                     act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+@@ -2796,7 +2827,18 @@
+             cur = amax_src1.res;
+         }
+ 
+-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
++        const bool fold_down_s =
++            down_exps_s != nullptr &&
++            down_exps_b == nullptr &&
++            post_exp_norm == nullptr &&
++            !weight_before_ffn &&
++            (loras == nullptr || loras->empty()) &&
++            arch != LLM_ARCH_MISTRAL4 &&
++            arch != LLM_ARCH_MELLUM &&
++            arch != LLM_ARCH_FLINT &&
++            arch != LLM_ARCH_LAGUNA;
++
++        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, fold_down_s ? nullptr : down_exps_s, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
+         cb(experts, "ffn_moe_down", il);
+ 
+@@ -2814,7 +2856,18 @@
+                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+                 }, &build_experts);
+ 
+-    if (down_exps_s) {
++    const bool fold_down_s =
++        down_exps_s != nullptr &&
++        down_exps_b == nullptr &&
++        post_exp_norm == nullptr &&
++        !weight_before_ffn &&
++        (loras == nullptr || loras->empty()) &&
++        arch != LLM_ARCH_MISTRAL4 &&
++        arch != LLM_ARCH_MELLUM &&
++        arch != LLM_ARCH_FLINT &&
++        arch != LLM_ARCH_LAGUNA;
++
++    if (down_exps_s && !fold_down_s) {
+         cb(experts, "ffn_moe_down_scaled", il);
+     }
+ 
+@@ -2831,7 +2884,15 @@
+     }
+ 
+     if (!weight_before_ffn) {
+-        experts = ggml_mul(ctx0, experts, weights);
++        ggml_tensor * eff_weights = weights;
++        if (fold_down_s) {
++            const int64_t n_expert = down_exps_s->ne[0];
++            ggml_tensor * s = ggml_reshape_3d(ctx0, down_exps_s, 1, n_expert, 1);
++            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
++            s = ggml_get_rows(ctx0, s, selected_experts);
++            eff_weights = ggml_mul(ctx0, weights, s);
++        }
++        experts = ggml_mul(ctx0, experts, eff_weights);
+         cb(experts, "ffn_moe_weighted", il);
+     }
+ 
+@@ -3279,8 +3340,31 @@
+ 
+     ggml_tensor * cur;
+ 
+-    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
++    bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
+     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
++    ggml_backend_dev_t dev_il = il >= 0 ? model.dev_layer(il) : nullptr;
++    const bool is_non_cpu_layer = dev_il && ggml_backend_dev_type(dev_il) != GGML_BACKEND_DEVICE_TYPE_CPU;
++    if (use_flash_attn && is_non_cpu_layer && kv_rows == nullptr) {
++        ggml_tensor * pk = k->type == GGML_TYPE_F32
++            ? ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, k->ne[0], k->ne[1], k->ne[2], k->ne[3])
++            : k;
++        ggml_tensor * pv = v_trans ? ggml_transpose(ctx0, v) : v;
++        if (pv->type == GGML_TYPE_F32) {
++            pv = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, pv->ne[0], pv->ne[1], pv->ne[2], pv->ne[3]);
++        }
++        ggml_tensor * pm = kq_mask && kq_mask->type != GGML_TYPE_F16
++            ? ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3])
++            : kq_mask;
++        ggml_tensor * probe = ggml_flash_attn_ext(ctx0, q, pk, pv, pm, kq_scale, hparams.f_max_alibi_bias,
++                hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
++        if (sinks) {
++            ggml_flash_attn_ext_add_sinks(probe, sinks);
++        }
++        ggml_prec_set_acc(probe, GGML_PREC_F32);
++        if (!ggml_backend_dev_supports_op(dev_il, probe)) {
++            use_flash_attn = false;
++        }
++    }
+     if (use_flash_attn) {
+         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
+ 
+@@ -3330,6 +3414,9 @@
+ 
+         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+     } else {
++        if (is_non_cpu_layer && ggml_is_quantized(k->type)) {
++            k = ggml_cast(ctx0, k, GGML_TYPE_F32);
++        }
+         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
+         cb(kq, "kq", il);
+ 
+@@ -3368,6 +3455,9 @@
+ 
+         if (!v_trans) {
+             // note: avoid this branch
++            if (is_non_cpu_layer && ggml_is_quantized(v->type)) {
++                v = ggml_cast(ctx0, v, GGML_TYPE_F32);
++            }
+             v = ggml_cont(ctx0, ggml_transpose(ctx0, v));
+             cb(v, "v_cont", il);
+         }
+@@ -4556,6 +4646,18 @@
+     ggml_set_input(inp->self_rel_pos_swa);
+     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+ 
++    const int64_t n_stream_full = inp->get_attn()->self_attn_mask.raw ? inp->get_attn()->self_attn_mask.raw->ne[3] : 1;
++    const int64_t n_tps_full    = ubatch.n_tokens / n_stream_full;
++    inp->self_pos_table = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv() + n_tps_full, n_stream_full);
++    ggml_set_input(inp->self_pos_table);
++    ggml_set_name(inp->self_pos_table, "attn_inp_pos_table");
++
++    const int64_t n_stream_swa = inp->get_attn()->self_attn_mask_swa.raw ? inp->get_attn()->self_attn_mask_swa.raw->ne[3] : 1;
++    const int64_t n_tps_swa    = ubatch.n_tokens / n_stream_swa;
++    inp->self_pos_table_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv() + n_tps_swa, n_stream_swa);
++    ggml_set_input(inp->self_pos_table_swa);
++    ggml_set_name(inp->self_pos_table_swa, "attn_inp_pos_table_swa");
++
+     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
+ }
+ 
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -256,6 +256,9 @@
+ 
+     // idx(i, j) = i*(extent + 1) + rel; out-of-band cells map to the zero column `extent`
+     void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
++
++    // [n_kv + n_tps, n_stream] I32: cell positions [0..n_kv-1] followed by query positions [n_kv..]
++    void set_input_pos_table(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+ 
+     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
+     bool has_cell_ext() const;
+@@ -468,6 +471,7 @@
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+ 
+     void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const; // inkling
++    void set_input_pos_table   (ggml_tensor * dst, const llama_ubatch * ubatch) const; // inkling
+ 
+ private:
+     llama_memory_status status;
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2052,7 +2052,37 @@
+ 
+                 data[h*(n_kv*n_tokens) + i*n_kv + j] = llama_relative_position_bucket(p0, ubatch->pos[i], hparams.n_rel_attn_bkts, false);
+             }
++        }
++    }
++}
++
++void llama_kv_cache::set_input_pos_table(ggml_tensor * dst, const llama_ubatch * ubatch) const {
++    const uint32_t n_tokens = ubatch->n_tokens;
++    const int64_t  n_stream_u = dst->ne[1];
++    GGML_ASSERT(n_tokens % n_stream_u == 0);
++    const int64_t  n_tps = n_tokens / n_stream_u;
++    const int64_t  n_kv  = dst->ne[0] - n_tps;
++    GGML_ASSERT(n_kv >= 0);
++
++    const bool is_host = ggml_backend_buffer_is_host(dst->buffer);
++    std::vector<int32_t> staging;
++    int32_t * base = is_host ? (int32_t *) dst->data : (staging.resize(n_stream_u * dst->ne[0]), staging.data());
++
++    for (int64_t s = 0; s < n_stream_u; ++s) {
++        const llama_seq_id seq_id = ubatch->seq_id[s * n_tps][0];
++        const auto & cells = v_cells[seq_to_stream[seq_id]];
++        int32_t * row = base + s * dst->ne[0];
++        const uint32_t csz = cells.size();
++        for (int64_t j = 0; j < n_kv; ++j) {
++            row[j] = ((uint32_t) j < csz && !cells.is_empty(j)) ? (int32_t) cells.pos_get(j) : (INT32_MIN / 2);
++        }
++        for (int64_t i = 0; i < n_tps; ++i) {
++            row[n_kv + i] = (int32_t) ubatch->pos[s * n_tps + i];
+         }
++    }
++
++    if (!is_host) {
++        ggml_backend_tensor_set(dst, staging.data(), 0, ggml_nbytes(dst));
+     }
+ }
+ 
+@@ -3232,6 +3262,10 @@
+     kv->set_input_pos_rel_flat(dst, ubatch, extent);
+ }
+ 
++void llama_kv_cache_context::set_input_pos_table(ggml_tensor * dst, const llama_ubatch * ubatch) const {
++    kv->set_input_pos_table(dst, ubatch);
++}
++
+ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+     kv->set_input_relative_pos(dst, ubatch, extent);
+ }
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1882,8 +1882,46 @@
+     const int n_layer_weights = hparams.n_layer_weights();
+     const int i_gpu_start = std::max(n_layer_weights + 1 - n_gpu_layers, 0);
+     const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_weights + 1);
++    int gpu_range_start = -1;
++    int gpu_range_end   = -1;
++    if (const char * env = getenv("LLAMA_GPU_LAYER_RANGE"); env && env[0] != '\0') {
++        int a = -1, b = -1;
++        if (sscanf(env, "%d-%d", &a, &b) == 2 && a >= 0 && b >= a) {
++            gpu_range_start = a;
++            gpu_range_end   = b;
++        } else if (sscanf(env, "%d", &a) == 1 && a >= 0) {
++            gpu_range_start = a;
++            gpu_range_end   = a;
++        }
++    }
++    const char * gpu_output_env = getenv("LLAMA_GPU_OUTPUT");
++    const int gpu_output_override = (gpu_output_env && gpu_output_env[0] != '\0') ? (atoi(gpu_output_env) != 0 ? 1 : 0) : -1;
++    if (!devices.empty() && (gpu_range_start >= 0 || gpu_output_override >= 0)) {
++        LLAMA_LOG_INFO("%s: custom GPU placement: LLAMA_GPU_LAYER_RANGE=%d..%d, LLAMA_GPU_OUTPUT=%d\n",
++            __func__, gpu_range_start, gpu_range_end, gpu_output_override);
++    }
+     auto get_layer_buft_list = [&](int ip) -> llama_model::impl::layer_dev {
+         const bool is_swa = ip < n_layer_weights && hparams.is_swa(hparams.loop_visit(ip));
++        if (!devices.empty()) {
++            if (ip == n_layer_weights && gpu_output_override >= 0) {
++                if (gpu_output_override > 0) {
++                    auto * dev = devices.at(0).dev;
++                    LLAMA_LOG_DEBUG("load_tensors: output layer assigned to device %s (LLAMA_GPU_OUTPUT)\n", ggml_backend_dev_name(dev));
++                    return {dev, &pimpl->gpu_buft_list.at(dev)};
++                }
++                LLAMA_LOG_DEBUG("load_tensors: output layer assigned to device %s (LLAMA_GPU_OUTPUT=0)\n", ggml_backend_dev_name(cpu_dev));
++                return {cpu_dev, &pimpl->cpu_buft_list};
++            }
++            if (ip < n_layer_weights && gpu_range_start >= 0) {
++                if (ip >= gpu_range_start && ip <= gpu_range_end) {
++                    auto * dev = devices.at(0).dev;
++                    LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s (LLAMA_GPU_LAYER_RANGE), is_swa = %d\n", ip, ggml_backend_dev_name(dev), is_swa);
++                    return {dev, &pimpl->gpu_buft_list.at(dev)};
++                }
++                LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s (outside LLAMA_GPU_LAYER_RANGE), is_swa = %d\n", ip, ggml_backend_dev_name(cpu_dev), is_swa);
++                return {cpu_dev, &pimpl->cpu_buft_list};
++            }
++        }
+         if (ip < i_gpu_start || (ip - i_gpu_start) >= act_gpu_layers) {
+             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", ip, ggml_backend_dev_name(cpu_dev), is_swa);
+             return {cpu_dev, &pimpl->cpu_buft_list};
+@@ -2636,9 +2674,19 @@
+         // tn.bid numbers the layers that hold weights, which go with their first visit
+         buft_list_layer = (uint32_t) tn.bid < hparams.n_layer_weights() ?
+             pimpl->dev_layer.at(hparams.loop_visit(tn.bid)).buft_list : pimpl->dev_output.buft_list;
++    }
++    const buft_list_t * buft_list_output = pimpl->dev_output.buft_list;
++    if ((tn.tensor == LLM_TENSOR_LOOP_RES_QUERY || tn.tensor == LLM_TENSOR_LOOP_KV_RES_QUERY) &&
++        hparams.loop_core_end > hparams.loop_core_start) {
++        const int last_core = (int) hparams.loop_core_end - 1;
++        if (last_core < (int) pimpl->dev_layer.size() &&
++            pimpl->dev_layer[last_core].dev &&
++            ggml_backend_dev_type(pimpl->dev_layer[last_core].dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            buft_list_output = &pimpl->cpu_buft_list;
++        }
+     }
+     return ml.create_tensor(
+-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
++        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, buft_list_output, buft_list_layer,
+         tn, ne, flags);
+ }
+ 
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2563,6 +2563,7 @@
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
++        ggml_tensor * mix_states(ggml_tensor * states, ggml_tensor * query);
+         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const llama_layer & layer, int module);
+         ggml_tensor * convolve(
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -7,8 +7,6 @@
+ // max elements of the dense relative bias per attention call, and max chunks per layer
+ static constexpr int64_t n_kq_bias_max  = int64_t(1) << 29;
+ static constexpr int64_t n_kq_chunk_max = 64;
+-// ubatches up to this many tokens keep the dense path
+-static constexpr int64_t n_tokens_banded_min = 32;
+ 
+ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+@@ -218,6 +216,30 @@
+ }
+ 
+ // attention over the depth: mix the earlier block outputs and cur with learned queries
++ggml_tensor * llama_model_inkling2::graph::mix_states(ggml_tensor * states, ggml_tensor * query) {
++    // `states` is already RMS-normalized [n_embd, K, n_tokens]; `query` is [n_embd, Q].
++    ggml_tensor * scores = nullptr;
++    if (n_tokens == 1) {
++        scores = ggml_mul_mat(ctx0, states, query);
++    } else {
++        const int64_t n_blocks = states->ne[1];
++        const int64_t n_query  = query->ne[1];
++        ggml_tensor * states_2d = ggml_reshape_2d(ctx0, states, n_embd, n_blocks * n_tokens);
++        ggml_tensor * scores_2d = ggml_mul_mat(ctx0, query, states_2d);
++        if (n_query == 1) {
++            scores = ggml_reshape_3d(ctx0, scores_2d, n_blocks, 1, n_tokens);
++        } else {
++            scores = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, scores_2d, n_query, n_blocks, n_tokens)));
++        }
++    }
++    scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
++
++    // Keep CONT(TRANSPOSE(states)) adjacent to MUL_MAT(..., scores) in cgraph->nodes for CPU fusion.
++    ggml_build_forward_expand(gf, scores);
++
++    return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
++}
++
+ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+     ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+     for (ggml_tensor * block : blocks) {
+@@ -225,12 +247,7 @@
+     }
+     states = ggml_rms_norm(ctx0, states, 1e-6f);
+ 
+-    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+-
+-    ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+-    scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+-
+-    return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
++    return mix_states(states, query);
+ }
+ 
+ // loop message controller: (1 - tanh(F h))*cur + tanh(G h)*message, h = D [rms(cur); rms(message)]; module: q, k, v, mlp
+@@ -294,26 +311,29 @@
+ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+     auto * inp  = build_inp_mem_hybrid_iswa_rel(hparams.n_relative_extent, hparams.n_swa);
+     auto * attn = inp->get_attn();
+-    // banded FA needs a position-contiguous cache; small ubatches stay dense for graph reuse
+-    inp->banded = cparams.flash_attn && n_tokens > n_tokens_banded_min;
+-    for (int i = 0; i < 2 && inp->banded; ++i) {
+-        inp->n_kv_banded[i] = (i ? attn->mctx->get_swa() : attn->mctx->get_base())->get_n_kv_pos_contiguous();
+-    }
++    inp->banded = cparams.flash_attn;
+     if (getenv("LLAMA_KV_POS_DEBUG") && atoi(getenv("LLAMA_KV_POS_DEBUG")) && n_tokens > 1) {
++        for (int i = 0; i < 2; ++i) {
++            inp->n_kv_banded[i] = (i ? attn->mctx->get_swa() : attn->mctx->get_base())->get_n_kv_pos_contiguous();
++        }
+         LLAMA_LOG_WARN("inkling2 graph: %d tokens, banded %d, banded n_kv full %u / window %u, n_kv full %u / window %u\n",
+                 (int) n_tokens, (int) inp->banded, inp->n_kv_banded[0], inp->n_kv_banded[1],
+                 attn->mctx->get_base()->get_n_kv(), attn->mctx->get_swa()->get_n_kv());
+     }
+     std::vector<std::pair<std::pair<bool, ggml_backend_dev_t>, bool>> banded_dev_ok;
+     const auto use_banded = [&](int il, bool swa) {
++        if (!inp->banded) {
++            return false;
++        }
+         const auto * cache = swa ? attn->mctx->get_swa() : attn->mctx->get_base();
++        const ggml_tensor * mask_raw  = swa ? attn->self_attn_mask_swa.raw  : attn->self_attn_mask.raw;
++        const ggml_tensor * mask_rows = swa ? attn->self_attn_mask_swa.rows : attn->self_attn_mask.rows;
+         const int64_t hd = hparams.n_embd_head_k(il);
+         const auto type_ok = [](ggml_type t) {
+-            return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
++            return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || t == GGML_TYPE_Q8_0;
+         };
+-        if (!(inp->n_kv_banded[swa] > 0 && (hd == 64 || hd == 128) && hparams.n_embd_head_v(il) == hd &&
+-                type_ok(cache->type_k()) && type_ok(cache->type_v()) && !cache->get_k_scale(il) && !cache->get_v_scale(il) &&
+-                (swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3] == 1)) {
++        if (!(mask_raw && !mask_rows && (hd == 64 || hd == 128) && hparams.n_embd_head_v(il) == hd &&
++                type_ok(cache->type_k()) && type_ok(cache->type_v()) && !cache->get_k_scale(il) && !cache->get_v_scale(il))) {
+             return false;
+         }
+         ggml_backend_dev_t dev = model.dev_layer(il);
+@@ -332,7 +352,9 @@
+         ggml_tensor * pv = ggml_new_tensor_4d(ctx0, cache->type_v(), hd, 1, nkv, 1);
+         ggml_tensor * pm = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, 1, 1, 1, 1);
+         ggml_tensor * pr = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, nh, 1, 1);
++        ggml_tensor * pt = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, 1);
+         ggml_tensor * op = ggml_flash_attn_ext_banded(ctx0, pq, pk, pv, pm, pr, 1.0f, 1);
++        ggml_flash_attn_ext_banded_set_pos_table(op, pt);
+         ggml_flash_attn_ext_add_sinks(op, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, nh, 1, 1));
+         ggml_prec_set_acc(op, GGML_PREC_F32);
+         const bool ok = ggml_backend_dev_supports_op(dev, op);
+@@ -356,15 +378,30 @@
+         cur = build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+     }
+ 
+-    std::vector<ggml_tensor *> blocks;
++    // Incremental RMS-normalized block cache: each finalized block is normalized once and prepended in reverse order.
++    std::vector<ggml_tensor *> blocks_norm;
++    ggml_tensor *              blocks_norm_cat = nullptr;
+ 
++    auto push_block = [&](ggml_tensor * block) {
++        ggml_tensor * bn = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), 1e-6f);
++        blocks_norm.push_back(bn);
++        blocks_norm_cat = blocks_norm_cat ? ggml_concat(ctx0, bn, blocks_norm_cat, 1) : bn;
++    };
++
++    auto mix_cached = [&](ggml_tensor * cur_t, ggml_tensor * query) {
++        ggml_tensor * cur_norm = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur_t, n_embd, 1, n_tokens), 1e-6f);
++        ggml_tensor * states   = blocks_norm_cat ? ggml_concat(ctx0, blocks_norm_cat, cur_norm, 1) : cur_norm;
++        return mix_states(states, query);
++    };
++
+     // each pass of the looped core restarts from the prelude state and reads the previous pass's blocks through messages
+     const int64_t n_loop_core = hparams.loop_n_pass > 1 ? hparams.loop_core_end - hparams.loop_core_start : 0;
+ 
+-    std::vector<ggml_tensor *> prelude_blocks;
+-    ggml_tensor *              prelude_cur = nullptr;
+-    std::vector<ggml_tensor *> bank;
+-    ggml_tensor *              bank_last = nullptr;
++    std::vector<ggml_tensor *> prelude_blocks_norm;
++    ggml_tensor *              prelude_blocks_norm_cat = nullptr;
++    ggml_tensor *              prelude_cur             = nullptr;
++    ggml_tensor *              pass_m_attn             = nullptr;
++    ggml_tensor *              pass_m_kv               = nullptr;
+ 
+     for (int il = 0; il < n_layer; ++il) {
+         const auto & layer = model.layers[il];
+@@ -377,29 +414,42 @@
+ 
+             if (ip == (int) hparams.loop_core_start) {
+                 if (pass == 0) {
+-                    prelude_blocks = blocks;
+-                    prelude_cur    = cur;
++                    prelude_blocks_norm     = blocks_norm;
++                    prelude_blocks_norm_cat = blocks_norm_cat;
++                    prelude_cur             = cur;
+                 } else {
+-                    bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+-                    bank_last = cur;
+-                    blocks    = prelude_blocks;
+-                    cur       = prelude_cur;
++                    ggml_tensor * bank_states = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
++                    for (size_t bi = prelude_blocks_norm.size() + 1; bi < blocks_norm.size(); ++bi) {
++                        bank_states = ggml_concat(ctx0, blocks_norm[bi], bank_states, 1);
++                    }
++                    ggml_tensor * q_all_attn = model.loop_res_query;
++                    ggml_tensor * q_all_kv   = model.loop_kv_res_query;
++                    if (q_all_attn->ne[1] != 2*n_loop_core) {
++                        q_all_attn = ggml_view_2d(ctx0, model.loop_res_query,    n_embd, 2*n_loop_core, model.loop_res_query->nb[1],    0);
++                        q_all_kv   = ggml_view_2d(ctx0, model.loop_kv_res_query, n_embd, 2*n_loop_core, model.loop_kv_res_query->nb[1], 0);
++                    }
++                    pass_m_attn = mix_states(bank_states, q_all_attn);
++                    pass_m_kv   = mix_states(bank_states, q_all_kv);
++                    ggml_build_forward_expand(gf, pass_m_attn);
++                    ggml_build_forward_expand(gf, pass_m_kv);
++
++                    blocks_norm     = prelude_blocks_norm;
++                    blocks_norm_cat = prelude_blocks_norm_cat;
++                    cur             = prelude_cur;
+                 }
+             }
+ 
+             if (pass > 0) {
+                 const int64_t row = 2*(ip - (int) hparams.loop_core_start);
+ 
+-                ggml_tensor * q_attn = ggml_view_2d(ctx0, model.loop_res_query,    n_embd, 2, model.loop_res_query->nb[1],    row*model.loop_res_query->nb[1]);
+-                ggml_tensor * q_kv   = ggml_view_2d(ctx0, model.loop_kv_res_query, n_embd, 2, model.loop_kv_res_query->nb[1], row*model.loop_kv_res_query->nb[1]);
+-
+-                // rows: (attn, mlp) and (k, v)
+-                ggml_tensor * m_attn = mix(bank, bank_last, q_attn);
+-                ggml_tensor * m_kv   = mix(bank, bank_last, q_kv);
+-
+                 for (int j = 0; j < 2; ++j) {
+-                    messages[j == 0 ? 0 : 3] = ggml_cont(ctx0, ggml_view_2d(ctx0, m_attn, n_embd, n_tokens, m_attn->nb[2], j*m_attn->nb[1]));
+-                    messages[j == 0 ? 1 : 2] = ggml_cont(ctx0, ggml_view_2d(ctx0, m_kv,   n_embd, n_tokens, m_kv->nb[2],   j*m_kv->nb[1]));
++                    if (n_tokens == 1) {
++                        messages[j == 0 ? 0 : 3] = ggml_view_2d(ctx0, pass_m_attn, n_embd, 1, n_embd*sizeof(float), (row + j)*pass_m_attn->nb[1]);
++                        messages[j == 0 ? 1 : 2] = ggml_view_2d(ctx0, pass_m_kv,   n_embd, 1, n_embd*sizeof(float), (row + j)*pass_m_kv->nb[1]);
++                    } else {
++                        messages[j == 0 ? 0 : 3] = ggml_cont(ctx0, ggml_view_2d(ctx0, pass_m_attn, n_embd, n_tokens, pass_m_attn->nb[2], (row + j)*pass_m_attn->nb[1]));
++                        messages[j == 0 ? 1 : 2] = ggml_cont(ctx0, ggml_view_2d(ctx0, pass_m_kv,   n_embd, n_tokens, pass_m_kv->nb[2],   (row + j)*pass_m_kv->nb[1]));
++                    }
+                 }
+             }
+         }
+@@ -421,9 +471,18 @@
+         // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
+         ggml_tensor * inputs[3] = {cur, cur, cur};
+         if (layer.attn_res_query) {
+-            ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
+-            for (int j = 0; j < 3; ++j) {
+-                inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
++            ggml_tensor * mixed = mix_cached(cur, layer.attn_res_query);
++            if (is_swa && mixed->ne[1] == 1) {
++                ggml_tensor * m2d = ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);
++                inputs[0] = inputs[1] = inputs[2] = m2d;
++            } else if (n_tokens == 1) {
++                for (int j = 0; j < 3; ++j) {
++                    inputs[j] = ggml_view_2d(ctx0, mixed, n_embd, 1, n_embd*sizeof(float), (is_swa ? 0 : j)*mixed->nb[1]);
++                }
++            } else {
++                for (int j = 0; j < 3; ++j) {
++                    inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
++                }
+             }
+         }
+ 
+@@ -496,30 +555,24 @@
+                 ggml_build_forward_expand(gf, cache->cpy_k(ctx0, Kcur, is_swa ? attn->get_k_idxs_swa() : attn->get_k_idxs(), il));
+                 ggml_build_forward_expand(gf, cache->cpy_v(ctx0, Vcur, is_swa ? attn->get_v_idxs_swa() : attn->get_v_idxs(), il));
+ 
+-                const int64_t n_kv_b = inp->n_kv_banded[is_swa];
++                const int64_t n_tps = n_tokens / n_stream;
+                 ggml_tensor * k_all = cache->get_k(ctx0, il);
+                 ggml_tensor * v_all = cache->get_v(ctx0, il);
+-                GGML_ASSERT(n_kv_b <= k_all->ne[2]);
+-                ggml_tensor * q_fa = ggml_permute(ctx0, ggml_reshape_4d(ctx0, Qcur, n_embd_head, n_head, n_tokens, 1), 0, 2, 1, 3);
+-                ggml_tensor * k_fa = ggml_permute(ctx0, ggml_view_4d(ctx0, k_all, k_all->ne[0], k_all->ne[1], n_kv_b, k_all->ne[3],
+-                        k_all->nb[1], k_all->nb[2], k_all->nb[3], 0), 0, 2, 1, 3);
++                ggml_tensor * q_fa = ggml_permute(ctx0, ggml_reshape_4d(ctx0, Qcur, n_embd_head, n_head, n_tps, n_stream), 0, 2, 1, 3);
++                ggml_tensor * k_fa = ggml_permute(ctx0, k_all, 0, 2, 1, 3);
+                 ggml_tensor * v_fa;
+                 if (v_all->nb[1] > v_all->nb[2]) { // transposed V
+-                    v_fa = ggml_view_4d(ctx0, v_all, n_kv_b, v_all->ne[1], v_all->ne[2], v_all->ne[3],
+-                            v_all->nb[1], v_all->nb[2], v_all->nb[3], 0);
+-                    v_fa = ggml_transpose(ctx0, ggml_permute(ctx0, v_fa, 0, 2, 1, 3));
++                    v_fa = ggml_transpose(ctx0, ggml_permute(ctx0, v_all, 0, 2, 1, 3));
+                 } else {
+-                    v_fa = ggml_permute(ctx0, ggml_view_4d(ctx0, v_all, v_all->ne[0], v_all->ne[1], n_kv_b, v_all->ne[3],
+-                            v_all->nb[1], v_all->nb[2], v_all->nb[3], 0), 0, 2, 1, 3);
++                    v_fa = ggml_permute(ctx0, v_all, 0, 2, 1, 3);
+                 }
+-                ggml_tensor * mask = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;
+-                ggml_tensor * m = ggml_cont(ctx0, ggml_view_4d(ctx0, mask, n_kv_b, mask->ne[1], mask->ne[2], mask->ne[3],
+-                        mask->nb[1], mask->nb[2], mask->nb[3], 0));
++                ggml_tensor * m = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;
+                 // exp(s + b)/(exp(t) + sum(exp(s + b))): the dense mask b - t with a zero sink
+                 ggml_tensor * rel_b = ggml_mul_mat(ctx0, layer.attn_rel_bias, Rcur);
+-                rel_b = ggml_reshape_4d(ctx0, rel_b, rel_b->ne[0], n_head, n_tokens, 1);
++                rel_b = ggml_reshape_4d(ctx0, rel_b, rel_b->ne[0], n_head, n_tps, n_stream);
+                 cur = ggml_flash_attn_ext_banded(ctx0, q_fa, k_fa, v_fa, m, rel_b, 1.0f/sqrtf(n_embd_head), rel_b->ne[0]);
+-                ggml_flash_attn_ext_add_sinks(cur, ggml_reshape_3d(ctx0, sinks, n_head, n_tokens, 1));
++                ggml_flash_attn_ext_banded_set_pos_table(cur, is_swa ? inp->self_pos_table_swa : inp->self_pos_table);
++                ggml_flash_attn_ext_add_sinks(cur, ggml_reshape_3d(ctx0, sinks, n_head, n_tps, n_stream));
+                 ggml_prec_set_acc(cur, GGML_PREC_F32);
+                 res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
+                 cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+@@ -604,7 +657,7 @@
+ 
+         // the first layer of each block starts a new residual stream, the earlier one joins the mixed blocks
+         if (ip % hparams.attn_res_block_size == 0) {
+-            blocks.push_back(inpSA);
++            push_block(inpSA);
+         } else {
+             cur = ggml_add(ctx0, inpSA, cur);
+         }
+@@ -613,7 +666,7 @@
+         cb(ffn_inp, "ffn_inp", il);
+ 
+         // MoE
+-        cur = ggml_reshape_2d(ctx0, mix(blocks, cur, layer.ffn_res_query), n_embd, n_tokens);
++        cur = ggml_reshape_2d(ctx0, mix_cached(cur, layer.ffn_res_query), n_embd, n_tokens);
+         if (messages[3]) {
+             cur = control(cur, messages[3], layer, 3);
+             cb(cur, "loop_ffn_inp", il);
+@@ -643,9 +696,10 @@
+ 
+         cur = ggml_add(ctx0, ffn_inp, cur);
+         cb(cur, "l_out", il);
++        ggml_build_forward_expand(gf, cur);
+     }
+ 
+-    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
++    cur = ggml_reshape_2d(ctx0, mix_cached(cur, model.output_res_query), n_embd, n_tokens);
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+ 
+     res->t_layer_inp[n_layer] = cur;

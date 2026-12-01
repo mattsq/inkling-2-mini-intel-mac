@@ -1,0 +1,42 @@
+Cheap undo for n-gram prompt lookup (hand-off 25.6/25.7): request the recurrent-state snapshots (n_rs_seq) for the n-gram
+lookups too, so a partly accepted draft is rolled back instead of decoded twice; LLAMA_NGRAM_RS=0 restores the old behaviour.
+A one-token decode writes only the state itself, as before (it can't be rolled back).
+
+--- a/common/common.h	2026-11-21 09:56:39
++++ b/common/common.h	2026-11-26 10:06:12
+@@ -17,6 +17,7 @@
+ #include <vector>
+ #include <map>
+ #include <algorithm>
++#include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
+ #include <cstdio>
+@@ -424,6 +425,15 @@
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+         });
++        // n-gram lookups too, unless LLAMA_NGRAM_RS=0: without the snapshots every partly accepted draft is decoded twice
++        const char * env = getenv("LLAMA_NGRAM_RS");
++        if (env == nullptr || atoi(env) != 0) {
++            needs_rs_seq = needs_rs_seq || std::any_of(types.begin(), types.end(), [&](auto t) {
++                return t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE || t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
++                       t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V || t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
++                       t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
++            });
++        }
+ 
+         return needs_rs_seq ? draft.n_max : 0u;
+     }
+--- a/src/llama-graph.cpp	2026-11-24 09:52:41
++++ b/src/llama-graph.cpp	2026-11-26 10:06:12
+@@ -4460,7 +4460,8 @@
+     const size_t row_size  = s->nb[1];
+     const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
+ 
+-    if (cparams.n_rs_seq == 0) {
++    // a single token can't be rolled back (see rs_max), so only the state itself (slot 0) is needed
++    if (cparams.n_rs_seq == 0 || n == 1) {
+         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
+                 n_cols, channels, n_seqs,
+                 conv_x->nb[1], conv_x->nb[2],

@@ -1,0 +1,70 @@
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -340,6 +340,29 @@
+ #endif
+ #endif
+ 
++#if defined(__APPLE__) && defined(__x86_64__) && !defined(GGML_TSAN_ENABLED)
++#include <mach/vm_statistics.h>
++#endif
++#if defined(__APPLE__) && defined(__x86_64__) && !defined(GGML_TSAN_ENABLED) && defined(VM_FLAGS_SUPERPAGE_SIZE_2MB)
++// local addition: GGML_SUPERPAGES=1 backs CPU buffers of 256 MiB or more with 2 MiB superpages on Intel
++// Macs (fewer TLB misses, prefetchers that do not stop every 4 KiB). Superpages are wired memory; when
++// the kernel cannot provide them the buffer silently falls back to normal pages. Sizes are rounded up
++// to 2 MiB for both kinds, so ggml_aligned_free always releases exactly what was allocated.
++#define GGML_SUPERPAGES_AVAILABLE 1
++static size_t ggml_superpage_size(size_t size) {
++    static int wanted = -1;
++    if (wanted < 0) {
++        const char * v = getenv("GGML_SUPERPAGES");
++        wanted = (v != NULL && atoi(v) != 0) ? 1 : 0;
++    }
++    const size_t sp = (size_t) 2 << 20;
++    if (!wanted || size < ((size_t) 256 << 20)) {
++        return 0;
++    }
++    return (size + sp - 1) & ~(sp - 1);
++}
++#endif
++
+ void * ggml_aligned_malloc(size_t size) {
+ #if defined(__s390x__)
+     const int alignment = 256;
+@@ -360,7 +383,23 @@
+   #elif defined(__APPLE__) && !defined(GGML_TSAN_ENABLED)
+     // libmalloc can keep freed pages in the process footprint, vm_deallocate returns them at once
+     GGML_UNUSED(alignment);
+-    kern_return_t alloc_status = vm_allocate((vm_map_t) mach_task_self(), (vm_address_t *) &aligned_memory, size, VM_FLAGS_ANYWHERE);
++    kern_return_t alloc_status = KERN_FAILURE;
++#if defined(GGML_SUPERPAGES_AVAILABLE)
++    const size_t sp_size = ggml_superpage_size(size);
++    if (sp_size > 0) {
++        size = sp_size;
++        alloc_status = vm_allocate((vm_map_t) mach_task_self(), (vm_address_t *) &aligned_memory, size,
++                                   VM_FLAGS_ANYWHERE | VM_FLAGS_SUPERPAGE_SIZE_2MB);
++        if (alloc_status != KERN_SUCCESS) {
++            GGML_LOG_WARN("%s: 2 MiB superpages not available for %.0f MiB (kern_return %d), using normal pages\n",
++                          __func__, size/(1024.0*1024.0), (int) alloc_status);
++            aligned_memory = NULL;
++        }
++    }
++#endif
++    if (alloc_status != KERN_SUCCESS) {
++        alloc_status = vm_allocate((vm_map_t) mach_task_self(), (vm_address_t *) &aligned_memory, size, VM_FLAGS_ANYWHERE);
++    }
+     int result = EFAULT;
+     switch (alloc_status) {
+         case KERN_SUCCESS:
+@@ -407,6 +446,12 @@
+     }
+ #elif defined(__APPLE__) && !defined(GGML_TSAN_ENABLED)
+     if (ptr != NULL) {
++#if defined(GGML_SUPERPAGES_AVAILABLE)
++        const size_t sp_size = ggml_superpage_size(size);
++        if (sp_size > 0) {
++            size = sp_size;
++        }
++#endif
+         vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)ptr, size);
+     }
+ #else

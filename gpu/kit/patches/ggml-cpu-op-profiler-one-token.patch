@@ -1,0 +1,66 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3284,6 +3284,36 @@
+     snprintf(key, sizeof(key), "%s / %s / %s", ggml_op_desc(node), is_mm ? ggml_type_name(w->type) : "-", name[0] ? name : "?");
+     ggml_cpu_prof_put(ggml_cpu_prof_fine, key, us, bytes);
+ }
++// GGML_CPU_PROFILE_ONE_TOKEN=1 records only one-token graphs (writing): graphs with an expert matmul or
++// flash attention, all of them on a single token. Prompt graphs and their GPU-split remainders are skipped.
++static int ggml_cpu_prof_one_token = -1;
++
++static bool ggml_cpu_prof_graph_selected(const struct ggml_cgraph * cgraph) {
++    if (ggml_cpu_prof_one_token < 0) {
++        const char * v = getenv("GGML_CPU_PROFILE_ONE_TOKEN");
++        ggml_cpu_prof_one_token = (v && atoi(v) != 0) ? 1 : 0;
++    }
++    if (!ggml_cpu_prof_one_token) {
++        return true;
++    }
++    bool found = false;
++    for (int i = 0; i < cgraph->n_nodes; i++) {
++        const struct ggml_tensor * t = cgraph->nodes[i];
++        int64_t n_tok;
++        if (t->op == GGML_OP_MUL_MAT_ID) {
++            n_tok = t->src[1]->ne[2];
++        } else if (t->op == GGML_OP_FLASH_ATTN_EXT || t->op == GGML_OP_FLASH_ATTN_EXT_BANDED) {
++            n_tok = t->src[0]->ne[1];
++        } else {
++            continue;
++        }
++        if (n_tok != 1) {
++            return false;
++        }
++        found = true;
++    }
++    return found;
++}
+ // ---------------------------------------------------------------------------------------------
+ 
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3314,6 +3344,8 @@
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    const bool prof_graph = state->ith == 0 && ggml_cpu_prof_on() && ggml_cpu_prof_graph_selected(cgraph);
++
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3328,7 +3360,7 @@
+ 
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+-        const bool    prof    = state->ith == 0 && ggml_cpu_prof_on();
++        const bool    prof    = prof_graph;
+         const int64_t prof_t0 = prof ? ggml_time_us() : 0;
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+         if (n_fused > 0) {
+@@ -3350,7 +3382,7 @@
+             ggml_cpu_prof_add(node, ggml_time_us() - prof_t0);
+         }
+     }
+-    if (state->ith == 0 && ggml_cpu_prof_state == 1) {
++    if (prof_graph) {
+         ggml_cpu_prof_graphs++;
+     }
+ 

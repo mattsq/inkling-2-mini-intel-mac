@@ -1,0 +1,795 @@
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 172789b..c263e73 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -56,6 +56,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/vec.cpp
+         ggml-cpu/ops.h
+         ggml-cpu/ops.cpp
++        ggml-cpu/sparse-attn.h
++        ggml-cpu/sparse-attn.cpp
+         )
+ 
+     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d3d5280..4c52aa3 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -1,4 +1,5 @@
+ #include "ops.h"
++#include "sparse-attn.h"
+ 
+ #include "ggml-cpu.h"
+ #include "ggml-impl.h"
+@@ -10950,7 +10951,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_decode_chunk(
+         int64_t ik2_start, int64_t ik2_end,
+         int64_t ic_start, int64_t ic_end,
+         bool apply_sinks,
+-        float * partials, int64_t partial_stride) {
++        float * partials, int64_t partial_stride,
++        const int32_t * sparse_blocks = nullptr,
++        int64_t sparse_begin = 0,
++        int64_t sparse_end = 0,
++        int64_t sparse_block_size = 0) {
+ 
+     const ggml_tensor * q         = dst->src[0];
+     const ggml_tensor * k         = dst->src[1];
+@@ -11031,8 +11036,18 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_decode_chunk(
+         }
+     };
+ 
+-    for (int64_t ic = ic_start; ic < ic_end; ic += B) {
+-        const int64_t nb = std::min(B, ic_end - ic);
++    const int64_t n_iterations = sparse_blocks ? sparse_end - sparse_begin : (ic_end - ic_start + B - 1) / B;
++    for (int64_t iteration = 0; iteration < n_iterations;) {
++        const int64_t ic = sparse_blocks ? sparse_blocks[sparse_begin + iteration] * sparse_block_size : ic_start + iteration * B;
++        int64_t blocks_in_tile = 1;
++        if (sparse_blocks) {
++            while (iteration + blocks_in_tile < n_iterations && blocks_in_tile * sparse_block_size < B &&
++                    sparse_blocks[sparse_begin + iteration + blocks_in_tile] == sparse_blocks[sparse_begin + iteration] + blocks_in_tile) {
++                ++blocks_in_tile;
++            }
++        }
++        const int64_t nb = std::min(sparse_blocks ? blocks_in_tile * sparse_block_size : B, ic_end - ic);
++        iteration += sparse_blocks ? blocks_in_tile : 1;
+ 
+         // mask the block; skip it if every head in this slice is fully masked
+         bool can_skip = true;
+@@ -11956,7 +11971,34 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         }
+         const int64_t n_active = ic_max - ic_min;
+ 
+-        if (n_active < 256 || nth == 1) {
++        ggml_cpu_sparse_attn_selection sparse = {nullptr, 0, 0};
++        if (ggml_cpu_sparse_attn_enabled()) {
++            sparse = ggml_cpu_sparse_attn_prepare(params, dst, ic_min, ic_max);
++        }
++
++        if (sparse.n_blocks > 0) {
++            const int64_t partial_size   = 2 + DV;
++            float *       partials_base  = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
++            const int64_t block_begin    = sparse.n_blocks * ith / nth;
++            const int64_t block_end      = sparse.n_blocks * (ith + 1) / nth;
++            const int64_t partial_stride = nth * partial_size;
++            float *       chunk_partials = partials_base + ith * partial_size;
++
++            if (block_begin < block_end) {
++                ggml_compute_forward_flash_attn_ext_f16_gqa_decode_chunk(
++                    params, dst, 0, nek2, ic_min, ic_max, ith == 0, chunk_partials, partial_stride,
++                    sparse.blocks, block_begin, block_end, sparse.block_size);
++            } else {
++                for (int64_t q_head = 0; q_head < neq2; q_head++) {
++                    float * q_partials = chunk_partials + q_head * partial_stride;
++                    q_partials[0] = -INFINITY;
++                    q_partials[1] = 0.0f;
++                }
++            }
++
++            ggml_barrier(params->threadpool);
++            ggml_flash_attn_ext_reduce_partials(params, dst, nth, 1, nth);
++        } else if (n_active < 256 || nth == 1) {
+             // Short/medium active KV window: parallelize across KV heads with zero internal barriers or partials.
+             const int64_t ik2_start = (nek2 * ith) / nth;
+             const int64_t ik2_end   = (nek2 * (ith + 1)) / nth;
+diff --git a/ggml/src/ggml-cpu/sparse-attn.cpp b/ggml/src/ggml-cpu/sparse-attn.cpp
+new file mode 100644
+index 0000000..450473c
+--- /dev/null
++++ b/ggml/src/ggml-cpu/sparse-attn.cpp
+@@ -0,0 +1,670 @@
++// Opt-in sparse attention for one-query decode (GGML_FA_SPARSE=1): for a long full-attention visit, attend exactly to the first
++// block, the recent window and the top-K older 4-position blocks, chosen by scoring the query against 4-bit summaries of the mean
++// key of each block (and of each 16-position coarse block first). The design follows the LSA kernels of the nanoattention engine
++// (justrach/nanoattention, MIT, adapted from qwegn, Apache-2.0); this is an independent CPU implementation.
++//
++// The summaries are kept per K tensor and checked on every call against each cell's position and a fingerprint of its first
++// 64 bytes of key data, so a cell rewritten at the same position (prompt-cache reuse, a new conversation) is re-summarised.
++// A stale summary could only change which blocks are chosen; the attention itself always reads the real K and V.
++
++#include "sparse-attn.h"
++
++#include "common.h"
++#include "ggml-cpu-impl.h"
++#include "vec.h"
++
++#include <algorithm>
++#include <cmath>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#if defined(__AVX2__)
++#include <immintrin.h>
++#endif
++
++static constexpr int64_t GGML_SPARSE_BLOCK  = 4;    // positions per fine block
++static constexpr int64_t GGML_SPARSE_DIM    = 128;  // head size this path supports
++static constexpr int64_t GGML_SPARSE_MAX_G  = 4;    // query heads per KV head
++static constexpr int64_t GGML_SPARSE_MAX_TH = 64;
++
++struct ggml_cpu_sparse_attn_config {
++    bool    enabled;
++    int64_t budget;      // positions attended in all (first block + chosen blocks + window), at least
++    int64_t budget_pct;  // and at least this percentage of the context
++    int64_t window;      // recent positions always attended
++    int64_t coarse_cap;  // coarse 16-position blocks kept before the fine pass; 0 scores every fine block; -1 (default): half the
++                         // fine blocks to keep, so the fine pass chooses from twice as many as it keeps
++    int64_t min_ctx;     // shorter active ranges stay exact
++    bool    oracle;      // diagnostic: score fine blocks with the real keys (log-sum-exp of the 4 rows), no speed gain
++    bool    rank_max;    // rank blocks by their largest weight in any query head instead of the sum over heads
++    int64_t layers;      // bit i set: the i-th full-attention K tensor seen (in graph order) may run sparse
++    float   cover;       // keep at least this share of the estimated weight of the older blocks (0: budget only)
++    int64_t rescore;     // choose blocks afresh every this many one-token steps (1: every step); any jump re-chooses
++};
++
++struct ggml_cpu_sparse_attn_q4 {
++    ggml_fp16_t min;
++    ggml_fp16_t scale;
++    uint8_t     quants[GGML_SPARSE_DIM / 2];
++};
++
++static_assert(sizeof(ggml_cpu_sparse_attn_q4) == 68, "unexpected sparse summary size");
++
++struct ggml_cpu_sparse_attn_cache {
++    const void * data = nullptr;
++    int64_t index = 0;  // order of first use
++    int64_t last_end = -1;      // position_end when blocks were last chosen
++    int64_t last_steps = 0;     // one-token steps since then
++    int64_t last_middle_end = 0;
++    bool    reuse = false;      // this call keeps the last choice
++    int64_t n_kv_heads = 0;
++    size_t  row_stride = 0;
++    size_t  head_stride = 0;
++
++    std::vector<int32_t>  position_tags;   // per position
++    std::vector<uint64_t> fingerprints;    // per fine block (its first row)
++    std::vector<uint8_t>  fine_dirty;      // per fine block, this call
++    std::vector<ggml_cpu_sparse_attn_q4> fine;    // [block][kv head]
++    std::vector<ggml_cpu_sparse_attn_q4> coarse;  // [coarse block][kv head]
++
++    // this call
++    bool    active = false;
++    int64_t n_fine = 0, n_coarse = 0, n_blocks = 0, n_window = 0, middle_end = 0, n_keep = 0;
++    std::vector<int32_t> candidates;
++    std::vector<int32_t> chosen;
++    std::vector<float>   logits;      // [query head][candidate]
++    std::vector<float>   importance;  // [candidate]
++    float   thread_max[GGML_SPARSE_MAX_TH][128];
++    double  thread_sum[GGML_SPARSE_MAX_TH][128];
++    std::vector<int32_t> selected;
++    std::vector<std::pair<float, int32_t>> ranked;
++};
++
++static int64_t ggml_cpu_sparse_attn_env_int(const char * name, int64_t fallback, int64_t min_value) {
++    const char * value = std::getenv(name);
++    if (value == nullptr || value[0] == '\0') {
++        return fallback;
++    }
++    char * end = nullptr;
++    const long parsed = std::strtol(value, &end, 10);
++    return end != value && *end == '\0' && parsed >= min_value && parsed <= std::numeric_limits<int32_t>::max() ? parsed : fallback;
++}
++
++static const ggml_cpu_sparse_attn_config & ggml_cpu_sparse_attn_get_config() {
++    static const ggml_cpu_sparse_attn_config config = [] {
++        const char * enabled = std::getenv("GGML_FA_SPARSE");
++        return ggml_cpu_sparse_attn_config {
++            enabled != nullptr && strcmp(enabled, "1") == 0,
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_BUDGET", 4096, 8),
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_BUDGET_PCT", 20, 0),
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_WINDOW", 1024, 4),
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_COARSE", -1, -1),
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_MIN_CTX", 8192, 1),
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_ORACLE", 0, 0) == 1,
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_RANK_MAX", 0, 0) == 1,
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_LAYERS", 0xffff, 0),
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_COVER_PCT", 0, 0) / 100.0f,
++            ggml_cpu_sparse_attn_env_int("GGML_FA_SPARSE_RESCORE", 4, 1),
++        };
++    }();
++    return config;
++}
++
++// diagnostic: GGML_FA_SPARSE_PROFILE=1 prints thread 0's time per phase at exit
++static double g_prof[6];
++static long   g_prof_calls;
++static double ggml_cpu_sparse_attn_now() {
++    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++static void ggml_cpu_sparse_attn_print_profile() {
++    if (g_prof_calls > 0) {
++        fprintf(stderr, "sparse-profile: %ld calls, us per call: plan %.1f fine-update %.1f coarse-update %.1f coarse-rank %.1f fine-rank %.1f total %.1f\n",
++                g_prof_calls, g_prof[0] / g_prof_calls, g_prof[1] / g_prof_calls, g_prof[2] / g_prof_calls, g_prof[3] / g_prof_calls,
++                g_prof[4] / g_prof_calls, g_prof[5] / g_prof_calls);
++    }
++}
++
++bool ggml_cpu_sparse_attn_enabled() {
++    return ggml_cpu_sparse_attn_get_config().enabled;
++}
++
++static void ggml_cpu_sparse_attn_quantize(const float * values, ggml_cpu_sparse_attn_q4 & output) {
++    float min_value = values[0];
++    float max_value = values[0];
++    for (int64_t i = 1; i < GGML_SPARSE_DIM; ++i) {
++        min_value = std::min(min_value, values[i]);
++        max_value = std::max(max_value, values[i]);
++    }
++    output.min = GGML_CPU_FP32_TO_FP16(min_value);
++    const float min_rounded = GGML_CPU_FP16_TO_FP32(output.min);
++    output.scale = GGML_CPU_FP32_TO_FP16(std::max(0.0f, max_value - min_rounded) / 15.0f);
++    const float scale = GGML_CPU_FP16_TO_FP32(output.scale);
++    const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
++    for (int64_t i = 0; i < GGML_SPARSE_DIM / 2; ++i) {
++        const int32_t low  = std::max(0, std::min(15, (int32_t) lrintf((values[2*i + 0] - min_rounded) * inverse)));
++        const int32_t high = std::max(0, std::min(15, (int32_t) lrintf((values[2*i + 1] - min_rounded) * inverse)));
++        output.quants[i] = (uint8_t) (low | (high << 4));
++    }
++}
++
++static void ggml_cpu_sparse_attn_dequantize(const ggml_cpu_sparse_attn_q4 & input, float * values) {
++    const float min_value = GGML_CPU_FP16_TO_FP32(input.min);
++    const float scale = GGML_CPU_FP16_TO_FP32(input.scale);
++    for (int64_t i = 0; i < GGML_SPARSE_DIM / 2; ++i) {
++        values[2*i + 0] = min_value + scale * (input.quants[i] & 0x0f);
++        values[2*i + 1] = min_value + scale * (input.quants[i] >> 4);
++    }
++}
++
++// dot products of one summary with the G queries of its KV head; out[g] = summary . q[g] before the attention scale
++static void ggml_cpu_sparse_attn_score_group(const ggml_cpu_sparse_attn_q4 & summary, const float * const * q, const float * q_sum,
++        int64_t G, float * out) {
++    float dot[GGML_SPARSE_MAX_G] = {0.0f, 0.0f, 0.0f, 0.0f};
++#if defined(__AVX2__) && defined(__FMA__)
++    __m256 acc[GGML_SPARSE_MAX_G];
++    for (int64_t g = 0; g < G; ++g) {
++        acc[g] = _mm256_setzero_ps();
++    }
++    const __m128i mask = _mm_set1_epi8(0x0f);
++    for (int64_t i = 0; i < GGML_SPARSE_DIM / 2; i += 8) {
++        const __m128i packed = _mm_loadl_epi64((const __m128i *) (summary.quants + i));
++        const __m256 low  = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(packed, mask)));
++        const __m256 high = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(packed, 4), mask)));
++        const __m256 lo = _mm256_unpacklo_ps(low, high);
++        const __m256 hi = _mm256_unpackhi_ps(low, high);
++        const __m256 v0 = _mm256_permute2f128_ps(lo, hi, 0x20);
++        const __m256 v1 = _mm256_permute2f128_ps(lo, hi, 0x31);
++        for (int64_t g = 0; g < G; ++g) {
++            acc[g] = _mm256_fmadd_ps(v0, _mm256_loadu_ps(q[g] + 2*i + 0), acc[g]);
++            acc[g] = _mm256_fmadd_ps(v1, _mm256_loadu_ps(q[g] + 2*i + 8), acc[g]);
++        }
++    }
++    for (int64_t g = 0; g < G; ++g) {
++        __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc[g]), _mm256_extractf128_ps(acc[g], 1));
++        s = _mm_hadd_ps(s, s);
++        s = _mm_hadd_ps(s, s);
++        dot[g] = _mm_cvtss_f32(s);
++    }
++#else
++    for (int64_t i = 0; i < GGML_SPARSE_DIM / 2; ++i) {
++        for (int64_t g = 0; g < G; ++g) {
++            dot[g] += (summary.quants[i] & 0x0f) * q[g][2*i + 0] + (summary.quants[i] >> 4) * q[g][2*i + 1];
++        }
++    }
++#endif
++    const float s = GGML_CPU_FP16_TO_FP32(summary.scale);
++    const float m = GGML_CPU_FP16_TO_FP32(summary.min);
++    for (int64_t g = 0; g < G; ++g) {
++        out[g] = s * dot[g] + m * q_sum[g];
++    }
++}
++
++static inline uint64_t ggml_cpu_sparse_attn_fingerprint(const char * row) {
++    uint64_t w[8];
++    memcpy(w, row, sizeof(w));
++    uint64_t h = 0x9e3779b97f4a7c15ull;
++    for (int i = 0; i < 8; ++i) {
++        h ^= w[i] + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
++    }
++    return h;
++}
++
++static bool ggml_cpu_sparse_attn_positions_consecutive(const int32_t * positions, int64_t end) {
++    for (int64_t i = 1; i < end; ++i) {
++        if (positions[i] != positions[i - 1] + 1) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// every thread, before any lock or barrier: the checks that need no shared state (sliding-window visits fail here)
++static bool ggml_cpu_sparse_attn_eligible(const ggml_tensor * dst, int64_t position_begin, int64_t position_end) {
++    const ggml_tensor * query = dst->src[0];
++    const ggml_tensor * key = dst->src[1];
++    const ggml_tensor * pos_table = dst->src[5];
++    const ggml_cpu_sparse_attn_config & config = ggml_cpu_sparse_attn_get_config();
++    const int64_t G = key->ne[2] > 0 ? query->ne[2] / key->ne[2] : 0;
++    return dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED && pos_table != nullptr && pos_table->type == GGML_TYPE_I32 &&
++            pos_table->nb[0] == sizeof(int32_t) && key->type == GGML_TYPE_F16 && key->nb[0] == sizeof(ggml_fp16_t) &&
++            query->type == GGML_TYPE_F32 && query->nb[0] == sizeof(float) && key->ne[0] == GGML_SPARSE_DIM &&
++            query->ne[0] == GGML_SPARSE_DIM && query->ne[2] <= 128 && G >= 1 && G <= GGML_SPARSE_MAX_G &&
++            key->nb[1] >= key->ne[2] * key->nb[2] && position_begin == 0 && position_end > config.min_ctx &&
++            position_end <= key->ne[1];
++}
++
++// thread 0, others waiting: the per-K-tensor checks, geometry and storage for this call
++static void ggml_cpu_sparse_attn_plan(ggml_cpu_sparse_attn_cache & cache, const ggml_tensor * dst, int64_t position_begin,
++        int64_t position_end) {
++    GGML_UNUSED(position_begin);
++    cache.active = false;
++    cache.selected.clear();
++    const ggml_tensor * query = dst->src[0];
++    const ggml_tensor * key = dst->src[1];
++    const ggml_tensor * pos_table = dst->src[5];
++    const ggml_cpu_sparse_attn_config & config = ggml_cpu_sparse_attn_get_config();
++    if (cache.index < 31 && !((config.layers >> cache.index) & 1)) {
++        return;
++    }
++    if (!ggml_cpu_sparse_attn_positions_consecutive((const int32_t *) pos_table->data, position_end)) {
++        return;
++    }
++
++    const int64_t n_blocks   = (position_end + GGML_SPARSE_BLOCK - 1) / GGML_SPARSE_BLOCK;
++    const int64_t n_window   = std::min(n_blocks - 1, (config.window + GGML_SPARSE_BLOCK - 1) / GGML_SPARSE_BLOCK);
++    const int64_t middle_end = n_blocks - n_window;
++    const int64_t budget     = std::max(config.budget, position_end * config.budget_pct / 100);
++    const int64_t n_budget   = std::max<int64_t>(2, budget / GGML_SPARSE_BLOCK);
++    const int64_t n_keep     = std::min(middle_end - 1, std::max<int64_t>(1, n_budget - n_window - 1));
++    if (middle_end <= 1 || n_keep >= middle_end - 1) {
++        return;
++    }
++
++    if (cache.n_kv_heads != key->ne[2] || cache.row_stride != key->nb[1] || cache.head_stride != key->nb[2]) {
++        cache.position_tags.clear();
++        cache.fingerprints.clear();
++        cache.fine.clear();
++        cache.coarse.clear();
++        cache.n_kv_heads  = key->ne[2];
++        cache.row_stride  = key->nb[1];
++        cache.head_stride = key->nb[2];
++    }
++    cache.reuse = config.rescore > 1 && cache.last_end >= 0 && position_end == cache.last_end + 1 &&
++                  cache.last_steps + 1 < config.rescore && !cache.chosen.empty() && n_blocks >= cache.n_blocks;
++    if (cache.reuse) {
++        cache.last_steps++;
++        cache.last_end = position_end;
++    } else {
++        cache.last_steps = 0;
++        cache.last_end = position_end;
++        cache.last_middle_end = middle_end;
++    }
++    cache.n_fine     = position_end / GGML_SPARSE_BLOCK;
++    cache.n_coarse   = cache.n_fine / 4;
++    cache.n_blocks   = n_blocks;
++    cache.n_window   = n_window;
++    cache.middle_end = middle_end;
++    cache.n_keep     = n_keep;
++    const size_t n_pos = (size_t) cache.n_fine * GGML_SPARSE_BLOCK;
++    if (cache.position_tags.size() < n_pos) {
++        cache.position_tags.resize(n_pos, std::numeric_limits<int32_t>::min());
++        cache.fingerprints.resize((size_t) cache.n_fine, 0);
++    }
++    if (cache.fine.size() < (size_t) cache.n_fine * cache.n_kv_heads) {
++        cache.fine.resize((size_t) cache.n_fine * cache.n_kv_heads);
++    }
++    if (cache.coarse.size() < (size_t) cache.n_coarse * cache.n_kv_heads) {
++        cache.coarse.resize((size_t) cache.n_coarse * cache.n_kv_heads);
++    }
++    cache.fine_dirty.assign(cache.n_fine, 0);
++    const size_t max_candidates = (size_t) std::max(cache.n_coarse, middle_end) + 8;
++    cache.logits.resize(max_candidates * query->ne[2]);
++    cache.importance.resize(max_candidates);
++    cache.active = true;
++}
++
++// all threads: re-summarise fine blocks whose cells changed (position or key fingerprint)
++static void ggml_cpu_sparse_attn_update_fine(ggml_cpu_sparse_attn_cache & cache, const ggml_tensor * key, const int32_t * positions,
++        int ith, int nth) {
++    const int64_t begin = cache.n_fine * ith / nth;
++    const int64_t end   = cache.n_fine * (ith + 1) / nth;
++    float values[GGML_SPARSE_DIM];
++    // a rewrite that starts inside a block and leaves its first row unchanged leaves that one block's summary slightly stale;
++    // that only affects which blocks are chosen, never the attention itself
++    static constexpr int64_t AHEAD = 16;
++    for (int64_t block = begin; block < end; ++block) {
++        if (block + AHEAD < end) {
++            __builtin_prefetch((const char *) key->data + (block + AHEAD) * GGML_SPARSE_BLOCK * key->nb[1], 0, 3);
++        }
++        const int64_t p0 = block * GGML_SPARSE_BLOCK;
++        // diagnostic GGML_FA_SPARSE_NO_FINGERPRINT=1: position checks only (to show what the fingerprint catches)
++        static const bool no_fp = std::getenv("GGML_FA_SPARSE_NO_FINGERPRINT") != nullptr;
++        const uint64_t fp = no_fp ? 0 : ggml_cpu_sparse_attn_fingerprint((const char *) key->data + p0 * key->nb[1]);
++        bool dirty = cache.fingerprints[block] != fp;
++        cache.fingerprints[block] = fp;
++        for (int64_t row = 0; row < GGML_SPARSE_BLOCK; ++row) {
++            dirty |= cache.position_tags[p0 + row] != positions[p0 + row];
++            cache.position_tags[p0 + row] = positions[p0 + row];
++        }
++        cache.fine_dirty[block] = dirty;
++        if (!dirty) {
++            continue;
++        }
++        for (int64_t head = 0; head < cache.n_kv_heads; ++head) {
++            const char * base = (const char *) key->data + block * GGML_SPARSE_BLOCK * key->nb[1] + head * key->nb[2];
++            for (int64_t d = 0; d < GGML_SPARSE_DIM; ++d) {
++                float sum = 0.0f;
++                for (int64_t row = 0; row < GGML_SPARSE_BLOCK; ++row) {
++                    sum += GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) (base + row * key->nb[1]))[d]);
++                }
++                values[d] = 0.25f * sum;
++            }
++            ggml_cpu_sparse_attn_quantize(values, cache.fine[(size_t) block * cache.n_kv_heads + head]);
++        }
++    }
++}
++
++// all threads: re-summarise coarse blocks with a changed child
++static void ggml_cpu_sparse_attn_update_coarse(ggml_cpu_sparse_attn_cache & cache, int ith, int nth) {
++    const int64_t begin = cache.n_coarse * ith / nth;
++    const int64_t end   = cache.n_coarse * (ith + 1) / nth;
++    float values[GGML_SPARSE_DIM];
++    float child[GGML_SPARSE_DIM];
++    for (int64_t block = begin; block < end; ++block) {
++        if (!(cache.fine_dirty[4*block] | cache.fine_dirty[4*block + 1] | cache.fine_dirty[4*block + 2] | cache.fine_dirty[4*block + 3])) {
++            continue;
++        }
++        for (int64_t head = 0; head < cache.n_kv_heads; ++head) {
++            std::fill(values, values + GGML_SPARSE_DIM, 0.0f);
++            for (int64_t f = 0; f < 4; ++f) {
++                ggml_cpu_sparse_attn_dequantize(cache.fine[(size_t) (4*block + f) * cache.n_kv_heads + head], child);
++                for (int64_t d = 0; d < GGML_SPARSE_DIM; ++d) {
++                    values[d] += 0.25f * child[d];
++                }
++            }
++            ggml_cpu_sparse_attn_quantize(values, cache.coarse[(size_t) block * cache.n_kv_heads + head]);
++        }
++    }
++}
++
++// all threads: importance of each candidate = sum over query heads of its softmax weight among the candidates; thread 0 then keeps
++// the top `count` (ties to the lower block) in cache.chosen, sorted. Fixed partition and summation order for a given thread count.
++static void ggml_cpu_sparse_attn_rank(const ggml_compute_params * params, ggml_cpu_sparse_attn_cache & cache,
++        const std::vector<ggml_cpu_sparse_attn_q4> & summaries, const ggml_tensor * query, float scale, int64_t count,
++        const ggml_tensor * oracle_key = nullptr) {
++    const int ith = params->ith;
++    const int nth = params->nth;
++    const int64_t n  = (int64_t) cache.candidates.size();
++    const int64_t NH = query->ne[2];
++    const int64_t G  = NH / cache.n_kv_heads;
++    const int64_t begin = n * ith / nth;
++    const int64_t end   = n * (ith + 1) / nth;
++
++    const float * q[128];
++    float q_sum[128];
++    for (int64_t h = 0; h < NH; ++h) {
++        q[h] = (const float *) ((const char *) query->data + h * query->nb[2]);
++        float s = 0.0f;
++        for (int64_t d = 0; d < GGML_SPARSE_DIM; ++d) {
++            s += q[h][d];
++        }
++        q_sum[h] = s;
++        cache.thread_max[ith][h] = -INFINITY;
++    }
++    float out[GGML_SPARSE_MAX_G];
++    for (int64_t i = begin; i < end; ++i) {
++        const int32_t block = cache.candidates[i];
++        for (int64_t kvh = 0; kvh < cache.n_kv_heads; ++kvh) {
++            if (oracle_key) {
++                for (int64_t g = 0; g < G; ++g) {
++                    float lr[GGML_SPARSE_BLOCK];
++                    float m = -INFINITY;
++                    for (int64_t r = 0; r < GGML_SPARSE_BLOCK; ++r) {
++                        const ggml_fp16_t * k = (const ggml_fp16_t *) ((const char *) oracle_key->data +
++                                (block * GGML_SPARSE_BLOCK + r) * oracle_key->nb[1] + kvh * oracle_key->nb[2]);
++                        float d = 0.0f;
++                        for (int64_t i = 0; i < GGML_SPARSE_DIM; ++i) {
++                            d += GGML_CPU_FP16_TO_FP32(k[i]) * q[kvh * G + g][i];
++                        }
++                        lr[r] = d * scale;
++                        m = std::max(m, lr[r]);
++                    }
++                    float se = 0.0f;
++                    for (int64_t r = 0; r < GGML_SPARSE_BLOCK; ++r) {
++                        se += expf(lr[r] - m);
++                    }
++                    out[g] = (m + logf(se)) / scale;
++                }
++            } else {
++                ggml_cpu_sparse_attn_score_group(summaries[(size_t) block * cache.n_kv_heads + kvh], q + kvh * G, q_sum + kvh * G, G, out);
++            }
++            for (int64_t g = 0; g < G; ++g) {
++                const int64_t h = kvh * G + g;
++                const float l = out[g] * scale;
++                cache.logits[(size_t) h * n + i] = l;
++                cache.thread_max[ith][h] = std::max(cache.thread_max[ith][h], l);
++            }
++        }
++    }
++    ggml_barrier(params->threadpool);
++
++    for (int64_t h = 0; h < NH; ++h) {
++        float m = -INFINITY;
++        for (int t = 0; t < nth; ++t) {
++            m = std::max(m, cache.thread_max[t][h]);
++        }
++        float * row = cache.logits.data() + (size_t) h * n + begin;
++        cache.thread_sum[ith][h] = end > begin ? ggml_vec_soft_max_f32((int) (end - begin), row, row, m) : 0.0;
++    }
++    ggml_barrier(params->threadpool);
++
++    float inv[128];
++    for (int64_t h = 0; h < NH; ++h) {
++        double s = 0.0;
++        for (int t = 0; t < nth; ++t) {
++            s += cache.thread_sum[t][h];
++        }
++        inv[h] = s > 0.0 ? (float) (1.0 / s) : 0.0f;
++    }
++    const bool rank_max = ggml_cpu_sparse_attn_get_config().rank_max;
++    float * imp = cache.importance.data();
++    std::fill(imp + begin, imp + end, 0.0f);
++    for (int64_t h = 0; h < NH; ++h) {
++        const float * row = cache.logits.data() + (size_t) h * n;
++        const float f = inv[h];
++        if (rank_max) {
++            for (int64_t i = begin; i < end; ++i) {
++                imp[i] = std::max(imp[i], row[i] * f);
++            }
++        } else {
++            for (int64_t i = begin; i < end; ++i) {
++                imp[i] += row[i] * f;
++            }
++        }
++    }
++    ggml_barrier(params->threadpool);
++
++    if (ith == 0) {
++        std::vector<std::pair<float, int32_t>> & ranked = cache.ranked;
++        ranked.resize((size_t) n);
++        for (int64_t i = 0; i < n; ++i) {
++            ranked[i] = { cache.importance[i], cache.candidates[i] };
++        }
++        count = std::min<int64_t>(count, n);
++        const float cover = ggml_cpu_sparse_attn_get_config().cover;
++        if (cover > 0.0f && &summaries == &cache.fine) {
++            std::sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) {
++                return a.first != b.first ? a.first > b.first : a.second < b.second;
++            });
++            double total = 0.0;
++            for (int64_t i = 0; i < n; ++i) {
++                total += ranked[i].first;
++            }
++            double kept = 0.0;
++            int64_t need = 0;
++            while (need < n && kept < cover * total) {
++                kept += ranked[need++].first;
++            }
++            count = std::max(count, need);
++        } else if (count < n) {
++            // the top `count` in any order (they are sorted by block below); the order is total, so the set is deterministic
++            std::nth_element(ranked.begin(), ranked.begin() + count, ranked.end(), [](const auto & a, const auto & b) {
++                return a.first != b.first ? a.first > b.first : a.second < b.second;
++            });
++        }
++        // diagnostic: GGML_FA_SPARSE_DEBUG=LO:HI prints the best rank and weight of the fine blocks covering positions [LO, HI)
++        static const char * dbg = std::getenv("GGML_FA_SPARSE_DEBUG");
++        if (dbg && summaries.size() == cache.fine.size() && &summaries == &cache.fine) {
++            long lo = 0, hi = 0;
++            if (sscanf(dbg, "%ld:%ld", &lo, &hi) == 2) {
++                std::vector<std::pair<float, int32_t>> all = ranked;
++                std::sort(all.begin(), all.end(), [](const auto & a, const auto & b) {
++                    return a.first != b.first ? a.first > b.first : a.second < b.second;
++                });
++                double kept = 0.0, total = 0.0;
++                for (int64_t i = 0; i < n; ++i) {
++                    total += all[i].first;
++                    if (i < count) {
++                        kept += all[i].first;
++                    }
++                }
++                int64_t best = -1; float best_w = 0.0f;
++                for (int64_t i = 0; i < n; ++i) {
++                    if (all[i].second * GGML_SPARSE_BLOCK + GGML_SPARSE_BLOCK > lo && all[i].second * GGML_SPARSE_BLOCK < hi) {
++                        best = i; best_w = all[i].first; break;
++                    }
++                }
++                fprintf(stderr, "sparse-debug: key %p n %ld keep %ld kept %.3f of %.3f; target best rank %ld weight %.4f (cutoff %.4f)\n",
++                        cache.data, (long) n, (long) count, kept, total, (long) best, best_w, count > 0 ? all[count - 1].first : 0.0f);
++            }
++        }
++        cache.chosen.resize(count);
++        for (int64_t i = 0; i < count; ++i) {
++            cache.chosen[i] = ranked[i].second;
++        }
++        std::sort(cache.chosen.begin(), cache.chosen.end());
++    }
++    ggml_barrier(params->threadpool);
++}
++
++ggml_cpu_sparse_attn_selection ggml_cpu_sparse_attn_prepare(
++        const ggml_compute_params * params,
++        const ggml_tensor * dst,
++        int64_t position_begin,
++        int64_t position_end) {
++    static std::mutex mutex;
++    static std::unordered_map<const void *, std::unique_ptr<ggml_cpu_sparse_attn_cache>> caches;
++    const ggml_tensor * query = dst->src[0];
++    const ggml_tensor * key   = dst->src[1];
++    const ggml_cpu_sparse_attn_config & config = ggml_cpu_sparse_attn_get_config();
++
++    if (params->nth > GGML_SPARSE_MAX_TH || !ggml_cpu_sparse_attn_eligible(dst, position_begin, position_end)) {
++        return {nullptr, 0, GGML_SPARSE_BLOCK};
++    }
++    if (params->ith == 0) {
++        std::lock_guard<std::mutex> lock(mutex);
++        if (caches.size() >= 64 && caches.find(key->data) == caches.end()) {
++            caches.clear();
++        }
++        std::unique_ptr<ggml_cpu_sparse_attn_cache> & cache_ptr = caches[key->data];
++        if (!cache_ptr) {
++            static int64_t next_index = 0;
++            cache_ptr = std::make_unique<ggml_cpu_sparse_attn_cache>();
++            cache_ptr->data = key->data;
++            cache_ptr->index = next_index++;
++        }
++        ggml_cpu_sparse_attn_plan(*cache_ptr, dst, position_begin, position_end);
++    }
++    ggml_barrier(params->threadpool);
++
++    ggml_cpu_sparse_attn_cache * cache;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        cache = caches.find(key->data)->second.get();
++    }
++    if (!cache->active) {
++        return {nullptr, 0, GGML_SPARSE_BLOCK};
++    }
++    static const bool prof = std::getenv("GGML_FA_SPARSE_PROFILE") != nullptr;
++    const bool p0 = prof && params->ith == 0;
++    double t[6] = {0};
++    if (p0) {
++        static bool registered = false;
++        if (!registered) {
++            registered = true;
++            atexit(ggml_cpu_sparse_attn_print_profile);
++        }
++        t[0] = ggml_cpu_sparse_attn_now();
++    }
++
++    if (cache->reuse) {
++        // the last choice, with every block from where the window began then; nothing else changed since (one more token)
++        if (params->ith == 0) {
++            cache->selected.clear();
++            cache->selected.push_back(0);
++            cache->selected.insert(cache->selected.end(), cache->chosen.begin(), cache->chosen.end());
++            for (int64_t b = std::min(cache->last_middle_end, cache->middle_end); b < cache->n_blocks; ++b) {
++                cache->selected.push_back((int32_t) b);
++            }
++        }
++        ggml_barrier(params->threadpool);
++        return {cache->selected.data(), (int64_t) cache->selected.size(), GGML_SPARSE_BLOCK};
++    }
++
++    const int32_t * positions = (const int32_t *) dst->src[5]->data;
++    ggml_cpu_sparse_attn_update_fine(*cache, key, positions, params->ith, params->nth);
++    ggml_barrier(params->threadpool);
++    if (p0) { t[1] = ggml_cpu_sparse_attn_now(); }
++    const int64_t coarse_cap = config.coarse_cap >= 0 ? config.coarse_cap : (cache->n_keep + 1) / 2;
++    const bool use_coarse = coarse_cap > 0 && (cache->middle_end - 1) > 4 * coarse_cap;
++    if (use_coarse) {
++        ggml_cpu_sparse_attn_update_coarse(*cache, params->ith, params->nth);
++        ggml_barrier(params->threadpool);
++    }
++    if (p0) { t[2] = ggml_cpu_sparse_attn_now(); }
++
++    float scale = 1.0f;
++    memcpy(&scale, (const float *) dst->op_params, sizeof(scale));
++
++    // candidates: every middle fine block, or the children of the best coarse blocks plus the few fine blocks no coarse block covers
++    if (params->ith == 0) {
++        cache->candidates.clear();
++        if (use_coarse) {
++            for (int64_t b = 0; b < cache->middle_end / 4; ++b) {
++                cache->candidates.push_back((int32_t) b);
++            }
++        } else {
++            for (int64_t b = 1; b < cache->middle_end; ++b) {
++                cache->candidates.push_back((int32_t) b);
++            }
++        }
++    }
++    ggml_barrier(params->threadpool);
++    if (use_coarse) {
++        ggml_cpu_sparse_attn_rank(params, *cache, cache->coarse, query, scale, coarse_cap);
++        if (params->ith == 0) {
++            std::vector<int32_t> coarse = cache->chosen;
++            cache->candidates.clear();
++            for (int32_t cb : coarse) {
++                for (int32_t c = 0; c < 4; ++c) {
++                    const int32_t b = 4*cb + c;
++                    if (b > 0 && b < cache->middle_end) {
++                        cache->candidates.push_back(b);
++                    }
++                }
++            }
++            for (int64_t b = std::max<int64_t>(1, 4 * (cache->middle_end / 4)); b < cache->middle_end; ++b) {
++                cache->candidates.push_back((int32_t) b);
++            }
++        }
++        ggml_barrier(params->threadpool);
++    }
++    if (p0) { t[3] = ggml_cpu_sparse_attn_now(); }
++    ggml_cpu_sparse_attn_rank(params, *cache, cache->fine, query, scale, cache->n_keep, config.oracle ? key : nullptr);
++    if (p0) { t[4] = ggml_cpu_sparse_attn_now(); }
++
++    if (params->ith == 0) {
++        cache->selected.clear();
++        cache->selected.reserve((size_t) 1 + cache->chosen.size() + cache->n_window);
++        cache->selected.push_back(0);
++        cache->selected.insert(cache->selected.end(), cache->chosen.begin(), cache->chosen.end());
++        for (int64_t b = cache->middle_end; b < cache->n_blocks; ++b) {
++            cache->selected.push_back((int32_t) b);
++        }
++    }
++    ggml_barrier(params->threadpool);
++    if (p0) {
++        t[5] = ggml_cpu_sparse_attn_now();
++        g_prof[1] += t[1] - t[0]; g_prof[2] += t[2] - t[1]; g_prof[3] += t[3] - t[2]; g_prof[4] += t[4] - t[3]; g_prof[5] += t[5] - t[0];
++        g_prof_calls++;
++    }
++    return {cache->selected.data(), (int64_t) cache->selected.size(), GGML_SPARSE_BLOCK};
++}
+diff --git a/ggml/src/ggml-cpu/sparse-attn.h b/ggml/src/ggml-cpu/sparse-attn.h
+new file mode 100644
+index 0000000..67b5b8f
+--- /dev/null
++++ b/ggml/src/ggml-cpu/sparse-attn.h
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include <cstdint>
++
++struct ggml_compute_params;
++struct ggml_tensor;
++
++struct ggml_cpu_sparse_attn_selection {
++    const int32_t * blocks;
++    int64_t n_blocks;
++    int64_t block_size;
++};
++
++bool ggml_cpu_sparse_attn_enabled();
++
++ggml_cpu_sparse_attn_selection ggml_cpu_sparse_attn_prepare(
++        const ggml_compute_params * params,
++        const ggml_tensor * dst,
++        int64_t position_begin,
++        int64_t position_end);

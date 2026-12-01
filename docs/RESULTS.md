@@ -1,0 +1,115 @@
+# Results
+
+All numbers are from one machine: a 2017 iMac with an Intel Core i5-7500 (4 cores, AVX2 + FMA + F16C, no AVX-512), 256 KB L2 per
+core, 6 MB L3, DDR4-2400 measured at 27.4 GB/s, and a Radeon Pro 570 (4 GB) reached through Vulkan on MoltenVK; macOS 13.7.
+Expect different numbers elsewhere.
+
+## The model and why it is hard on this machine
+
+- Inkling 2 Mini (llama.cpp architecture `inkling2`): 24 layers, of which layers 6-17 run three times, so 48 layer visits per token.
+- 128 experts with 8 used per token. Experts in layers 0-19 are NVFP4; attention is Q4_K.
+- 40 of the 48 visits use a 1,024-token sliding window; 8 use full attention.
+- About 2.95 GB of weights are read for every token written. At 27.4 GB/s that caps one-token writing at about 9.3 tokens/s.
+
+## Writing speed (one token at a time)
+
+`llama-bench` tg64, hybrid mode (everything on the CPU except the output head on the Radeon), 3 threads:
+
+| Date (Nov 2026) | Tokens/s | What changed |
+|---|---|---|
+| 21 | ~3.9 | as installed (Unsloth's CPU runtime, 4 threads) |
+| 22 | 4.7 | early patches (1-23 in `docs/PATCHES.md` all predate 26 Nov) |
+| 24 | 6.87 | |
+| 26 | 7.27 | first agent rounds (patches 24-26) |
+| 27-28 | 7.34-7.53 | rounds 3-6 (patches 26-28) |
+| 29 | 7.99, then 8.1-8.25 | rounds 7 and 8 (patches 29-30, one-token streaming kernels) |
+| 30 | ~8.3 | round 9 (patch 31, batch kernels; writing level) |
+| Dec 2 | ~8.3 | round 12 (patch 34, sparse attention: faster only above 8,192 tokens of context) |
+
+The ceiling is about 9.3. At the live 3 threads, one-token weight streaming runs within a few percent of the memory limit.
+
+## Other paths (30 Nov, live build)
+
+| Path | Speed |
+|---|---|
+| Draft verification batches (prompt lookup), depth 0 | pp2 ~10.6, pp4 ~15.2, pp8 ~20.4, pp16 ~26.4 tokens/s |
+| Prompt reading, 512 tokens, 4 threads | ~38 tokens/s |
+| Prompt reading inside Claude Code requests | ~32 tokens/s (was 11.5 on 23 Nov) |
+| Long code edit through the server, plain reply (4,800 tokens, ~84% of drafts accepted) | ~14.3-14.6 tokens/s |
+| Writing at 16,384 tokens of context (CPU only, exact attention) | 6.43 tokens/s, against 8.05 at depth 0 (see Long contexts) |
+
+## Long contexts
+
+Writing slows as the context grows, because the 8 full-attention visits read the whole KV cache for every token (about 33 MB per
+1,000 tokens of context). Live hybrid settings with exact attention (1 Dec): 7.68 tokens/s at 256 tokens, 6.37 at 16K, 5.31 at
+32K, 4.13 at 64K. The exact attention kernels were already close to the memory limit (`docs/LESSONS.md`).
+
+Patch 34 (sparse attention; `SPARSE=1` in `run.sh`, the default) lets each one-token step in those 8 visits read the first block,
+the last 1,024 positions and the best-matching older 4-position blocks: at least 4,096 positions or 20% of the context. It acts
+only above 8,192 tokens.
+
+Live server, hybrid settings (`writing-speed/tools/longctx_bench.sh`, 64 tokens written twice at each depth, 1-2 Dec):
+
+| Context | Exact (`SPARSE=0`) | Sparse (default) |
+|---|---|---|
+| 16,384 | 6.2-6.4 tokens/s | 7.2-7.4 tokens/s (+17%) |
+| 32,768 | 4.6-5.3 tokens/s | 6.6-6.9 tokens/s (+30%) |
+
+Accuracy, one token at a time over 256 positions after the given depth, against exact attention (CPU only):
+
+| Context | ms per token, exact -> sparse | Mean KLD (p99) | Same top token | 20 hidden codes |
+|---|---|---|---|---|
+| 16,384 | 162 -> 140 | 0.0020 (0.039) | 99.6% | 20/20, same margins (mean 6.8 logits) |
+| 32,768 | 193-202 -> 150-151 | 0.0025 (0.023) | 98.0% | 20/20, same margins (mean 6.3 logits) |
+
+For scale: the exact model with 4 threads instead of 3 gives a KLD of 0.00095, and a q8_0 KV cache gives 0.0019 at 16K. The
+98.0% at 32K is below the 98.5% bar of the depth-0 kernel gates (see Quality); the hidden-code test found every code, with the
+same confidence as exact attention.
+
+- **Reused prompt states.** The server reuses cached prompt states. A test that reuses one for a second document, with different
+  codes at the same positions, answered 10/10; it answered 3/5 when the cached block summaries were checked by position alone,
+  which is why each block keeps a fingerprint of its keys.
+- **Not sped up:** prompt reading and draft-verification batches (prompt lookup) stay exact, so a Claude Code session gains less
+  than plain writing. CPU only (`MODE=gpu` is unaffected), F16 KV cache only. 64K was not measured with it.
+- The KLD and hidden-code figures come from a llama.cpp tool written for this project (saved prompt states, then one teacher-forced
+  token at a time); it is not part of the patch set.
+
+## Claude Code on the local model
+
+Measured with Claude Code driving the server through `agent-test/claude-local.sh` (sandboxed, Read/Edit/Write/Bash only).
+
+- **JSON tool calls and prompt lookup.** The model writes tool calls as JSON, so code in a Write or Edit is escaped, while the file it
+  copies from sits unescaped in the prompt. Prompt lookup then rarely matches. Patch 32 adds an escaped copy of the prompt to the
+  lookup (`writing-speed/tools/toolcall_draft_test.sh`):
+
+  | Case | Before | After |
+  |---|---|---|
+  | Long file rewritten with Write | 35.7% drafts accepted, 6.66 t/s, 1,037 s | 97.5%, 15.65 t/s, 566 s |
+  | Small file, Write | 31-32%, 7.1-7.3 t/s | 83%, 12.2 t/s |
+  | Small Edit | 58%, 9.5 t/s | 81%, 12.7 t/s |
+  | Plain code-block reply | 80%, 12.6 t/s | unchanged |
+
+  At temperature 1 with thinking on (the live default), the long Write ran at 15.55 t/s with the change and 6.63 t/s without it.
+  Every answer was identical to the old build's.
+- **A real coding task** (fix two bugs and finish a command so that 13 tests pass): 45 minutes on 23 Nov, 26.5-28.5 minutes on 30 Nov.
+  About half of the model's output in that task is thinking, which prompt lookup cannot draft.
+- **Session start.** Claude Code's first request is about 6,400 tokens. On a running server a new session in a known folder already
+  reuses the shared part; patch 33 keeps it across restarts: 6,367 tokens (213 s) -> 2,395 tokens (76 s) for the first session
+  after a restart. The rest (the user message and a system message with the session id after it) can never be reused.
+
+## Quality
+
+Every change was checked against the original model's outputs:
+
+- KL divergence of the next-token distribution on fixed text, one token at a time and in batches of 4, 16 and 512 tokens.
+  Gate: mean KLD <= 0.003 and the same top token >= 98.5%. Live build: 0.001144 / 99.511% (1 token), 0.001475 / 99.511% (4),
+  0.002063 / 99.316% (16), 0.001105 / 98.824% (512).
+- Against the stock runtime, with `gpu-setup.sh`'s own test (the original model, llama.cpp's README, 1,024 tokens in batches of
+  512, CPU only): mean KLD 0.0042 +- 0.0028, same top token 99.0% (fresh clone and live build alike, 1 Dec).
+- An undo check (draft rollback): 18/18 same top token, largest KLD 0.00606.
+- Repeatability: the same build gives the same output on every run at a fixed thread count.
+- End-to-end checks after every deploy: four quality prompts, two pictures, a 16,000-token document question and its follow-up.
+- Sparse attention (patch 34) is the one deliberate approximation: see Long contexts.
+
+The lean model (`lean/lean-model.sh`, 15 GB against 17.6 GB) changes the attention and output-head precision. Against the original
+file it gave mean KLD 0.0122 and the same top token 98.4% of the time on 510 positions, and wrote 29% faster at the time.

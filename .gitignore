@@ -1,0 +1,55 @@
+# downloads and builds (setup.sh, gpu/gpu-setup.sh)
+/models/
+/runtime/
+/gpu/build/
+/gpu/src/
+/gpu/llama.cpp-source.tar.gz*
+/gpu/kit/*
+!/gpu/kit/patches/
+/gpu/membw
+/gpu/kld-base.bin
+/gpu/*.log
+/gpu/gpu-report*.txt
+
+# run.sh and the lean model recipe
+/server.log
+/smoke-test.txt
+/profile.txt
+/prompt-cache/
+/handover/logs/
+/handover/slots/
+/lean/*.log
+/lean/kld-base.bin
+/lean/lean-report-*.txt
+/lean/lean-types-q4_k.txt
+/lean/lean-types-q5_k.txt
+/lean/lean-types-q6_k.txt
+
+# test output
+/writing-speed/logs/
+
+# Claude Code's state for the local launcher: only the settings file is shared
+/agent-test/claude-config/*
+!/agent-test/claude-config/settings.json
+/agent-test/claude-config-*/
+
+# agent harness working folders
+/hunt6/integration/
+/hunt6/*/src/
+/hunt6/*/build/
+/hunt6/*/logs/
+/hunt6/*/control-bin/
+/hunt6/*.pid
+/hunt6/*.log
+/hunt6/shared/BOARD*.md
+/hunt6/shared/bench-log.txt
+/hunt6/shared/bench.lockfile
+/hunt6/shared/queue
+/hunt6/shared/last-agent
+/hunt6/shared/kld-base-*.bin
+/hunt6/shared/rollback_check_live
+/hunt6/shared/vw_text.txt
+/hunt6/shared/kld-text.txt
+
+__pycache__/
+.DS_Store

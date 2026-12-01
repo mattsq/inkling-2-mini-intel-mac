@@ -1,0 +1,177 @@
+--- a/src/llama-moe-cache.cpp	2026-11-21 16:56:31.768301008 +1100
++++ b/src/llama-moe-cache.cpp	2026-11-21 16:56:31.770359905 +1100
+@@ -186,8 +186,9 @@
+     // a zero slot is used at most once per token, a miss that does not get one is cached instead
+     // returns false if the ids select more distinct experts than there are slots
+     template <typename F>
++    // tick: tokens to add to the clock of the layer, 0 for the later visits of a looped layer (the first visit counted them)
+     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
+-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
++            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, int64_t tick) {
+         fills.clear();
+         cpu.clear();
+         n_hit = 0;
+@@ -283,7 +284,7 @@
+             move(s, class_of(key));
+             fills.push_back({ e, s });
+         }
+-        clock[il] += n_tokens;
++        clock[il] += tick;
+         return true;
+     }
+ };
+@@ -311,6 +312,28 @@
+     return true;
+ }
+ 
++// looped layers: the later visits of a layer read views of the experts of its first visit (see llama_model_loop_views)
++// returns the earlier layer whose experts the experts of layer il are views of, -1 if none
++static int32_t llama_moe_cache_first_visit(const llama_model & model, size_t il, const std::vector<ggml_tensor *> & experts) {
++    if (experts.empty() || experts[0]->view_src == nullptr) {
++        return -1;
++    }
++    for (size_t i0 = 0; i0 < il; ++i0) {
++        const auto e0 = llama_moe_cache_layer_experts(model.layers[i0]);
++        if (e0.size() != experts.size()) {
++            continue;
++        }
++        bool same = true;
++        for (size_t k = 0; k < e0.size() && same; ++k) {
++            same = e0[k]->view_src == nullptr && experts[k]->view_src == e0[k] && experts[k]->view_offs == 0;
++        }
++        if (same) {
++            return (int32_t) i0;
++        }
++    }
++    return -1;
++}
++
+ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
+     return t->buffer != nullptr &&
+         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+@@ -338,6 +361,7 @@
+         int32_t id;                       // device
+         std::vector<ggml_tensor *> ref;   // expert tensors of the first layer
+         std::vector<int32_t> layers;
++        std::vector<int32_t> visits;      // later visits of looped layers in this group, they share the slots of their first visit
+         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
+         size_t host_bytes = 0;
+         int32_t n_slots = 0;
+@@ -346,6 +370,7 @@
+ 
+     struct layer {
+         int32_t ig = -1;                    // -1 if the layer is not cached
++        int32_t first = -1;                 // the first visit of a looped layer, whose slots, LRU keys and CPU map this visit shares
+         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
+         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
+         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
+@@ -431,6 +456,17 @@
+                 continue;
+             }
+             const int32_t id = (int32_t) (it_dev - devices.begin());
++            const int32_t first = llama_moe_cache_first_visit(model, il, experts);
++            if (first >= 0 && model.dev_layer(first) == model.dev_layer(il)) {
++                auto itf = std::find_if(groups.begin(), groups.end(), [&](const group & g) {
++                    return std::find(g.layers.begin(), g.layers.end(), first) != g.layers.end();
++                });
++                if (itf != groups.end()) {
++                    itf->visits.push_back(il);
++                    layers[il].first = first;
++                    continue;
++                }
++            }
+             auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.id == id && llama_moe_cache_same_layout(g.ref, experts); });
+             if (it == groups.end()) {
+                 groups.emplace_back();
+@@ -518,6 +554,7 @@
+             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
+             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
++            n_tensors_host  += g.visits.size()*(n_zero > 0 ? 2 : 1); // own slot maps of the later visits, the CPU map is shared
+         }
+         if (n_tensors_host == 0) {
+             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
+@@ -582,6 +619,27 @@
+                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
+                 }
+             }
++            for (int32_t il : g.visits) {
++                layer & l = layers[il];
++                const layer & lf = layers[l.first];
++                l.ig      = (int32_t) ig;
++                l.experts = llama_moe_cache_layer_experts(model.layers[il]);
++                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                    bindings[l.experts[ip]] = { l.first, (int32_t) ip, bindings.at(lf.experts[ip]).cached };
++                }
++                // an own slot map, so that the copy callback knows which visit looks it up, filled from the first visit's
++                l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
++                ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
++                layer_of[l.slot_map] = { il, false };
++                buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
++                if (n_zero > 0) {
++                    l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
++                    ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
++                    layer_of[l.slot_map_cpu] = { il, true };
++                    buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
++                    l.cpu_map = lf.cpu_map; // the visits run one after another
++                }
++            }
+             devices[g.id].buf_size += alloc_size(g, g.n_slots);
+         }
+ 
+@@ -609,6 +667,12 @@
+                         g.lru.slot_map[il] = slots;
+                     }
+                 }
++                for (int32_t il : g.visits) {
++                    if (layers[il].slot_map != nullptr) {
++                        int32_t * slots = (int32_t *) layers[il].slot_map->data;
++                        std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
++                    }
++                }
+             }
+         }
+ 
+@@ -632,6 +696,9 @@
+                     LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
+                         g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
+                         (double) g.n_slots/(g.layers.size()*n_expert_used));
++                    if (!g.visits.empty()) {
++                        LLAMA_LOG_INFO("%s:     plus %zu later visits of looped layers, sharing the slots of their first visit\n", __func__, g.visits.size());
++                    }
+                 }
+             }
+         }
+@@ -770,8 +837,10 @@
+         if (it == layer_of.end()) {
+             return false;
+         }
+-        const int32_t il      = it->second.first;
+-        const bool    has_cpu = it->second.second;
++        const int32_t il_visit = it->second.first;
++        const bool    has_cpu  = it->second.second;
++        // a later visit of a looped layer plans, uploads and fills the slot map as its first visit
++        const int32_t il = layers[il_visit].first >= 0 ? layers[il_visit].first : il_visit;
+         layer & l = layers[il];
+         group & g = groups[l.ig];
+ 
+@@ -818,7 +887,8 @@
+             return (size_t) (acc >> 16);
+         };
+         size_t n_hit = 0;
+-        if (!g.lru.plan(il, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
++        const int64_t n_tok = sel->src[0]->ne[1];
++        if (!g.lru.plan(il, ids.data(), ids.size(), n_tok, n_used, n_zero, n_cpu, fills, cpu, n_hit, il_visit == il ? n_tok : 0)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
+         if (has_cpu) {
+@@ -897,7 +967,8 @@
+     for (size_t il = 0; il < model.layers.size(); ++il) {
+         auto experts = llama_moe_cache_layer_experts(model.layers[il]);
+         if (experts.empty() || model.dev_layer(il) != dev ||
+-            !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
++            !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight) ||
++            llama_moe_cache_first_visit(model, il, experts) >= 0) {
+             continue;
+         }
+         auto it = std::find_if(refs.begin(), refs.end(), [&](const std::vector<ggml_tensor *> & ref) { return llama_moe_cache_same_layout(ref, experts); });
