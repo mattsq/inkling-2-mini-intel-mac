@@ -16,9 +16,9 @@ third. The scripts are in `hunt6/` (see `hunt6/README.md`); this page explains t
 
 - **One fair queue for the machine** (`hunt6/shared/run-locked.sh`): every build, benchmark, op test and quality check takes the
   lock, runs are capped, and two waiting agents take turns. Without it, one agent's build would distort the other's benchmark.
-- **One judge** (`hunt6/shared/judge.sh NAME OPS [--batch] [--depth N] [--tgdepth N] [--prompt]`): builds the candidate, runs the
-  op tests, alternates old and new builds over several rounds, and runs the quality gates (KL divergence at 1, 4, 16 and 512 tokens,
-  repeatability, the draft-rollback check). It posts a one-line verdict.
+- **One judge** (`hunt6/shared/judge.sh NAME OPS [--batch] [--depth N] [--tgdepth N] [--ppdepth N] [--prompt]`): builds the
+  candidate, runs the op tests, alternates old and new builds over several rounds, and runs the quality gates (KL divergence
+  at 1, 4, 16 and 512 tokens, repeatability, the draft-rollback check). It posts a one-line verdict.
 - **A board** (`hunt6/shared/BOARD.md`, written with `post.sh`): one line per PLAN, FINDING, DEADEND, CANDIDATE, MERGE-REQUEST,
   REVIEW, QUESTION, NOTE or BASELINE. The orchestrator waits on it with `coord-watch.sh`.
 - **Merge only judged wins**: an agent commits a change that the judge kept and posts a MERGE-REQUEST; the orchestrator re-checks it
@@ -40,5 +40,7 @@ third. The scripts are in `hunt6/` (see `hunt6/README.md`); this page explains t
 - **Prototypes need hardening.** Codex's sparse-attention prototype (round 12) passed its own tests, but its block budget was
   silently capped and its cache check missed rewritten positions, which a server test with moved codes exposed. The orchestrator
   finished it (patch 34).
+- **Two agents can share one file if the brief splits it by function.** In round 13 both changed the CPU attention code
+  (Antigravity the prompt path, Codex the 2-17-query path and sparse attention); their commits merged cleanly (patch 35).
 - **The orchestrator's end-to-end tests found the biggest wins** (the JSON tool-call drafting fix and the prompt disk cache):
   measuring the real workload (Claude Code sessions) beat profiling a benchmark.

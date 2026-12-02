@@ -32,6 +32,11 @@ machine described in `docs/RESULTS.md`.
     even when blocks were chosen with the real keys. Test with many codes (we use 20) and report each answer's margin.
   - Checking cached block summaries by position alone is unsafe when the server reuses prompt states: a second document written
     over the same positions kept stale summaries and lost 2 of 5 codes. Each block now keeps a fingerprint of its keys.
+- **Exact prompt attention still had room.** At 4 threads the old prompt kernel reached about 208 GFLOPS, under half the CPU's
+  FMA peak; a tiled AVX2 kernel (patch 35) made the attention step about 40% faster and reading at 16K 7-8% faster, with
+  bit-identical output.
+- **A fast path's size limit hid a cliff:** the exact small-batch path stopped at 8 queries, so 9-17-token draft batches took the
+  generic path. Extending it to 17 (patch 35) took 2-12% off each drafted token at 16K.
 
 ## Batches (draft verification and prompts)
 
@@ -50,6 +55,12 @@ machine described in `docs/RESULTS.md`.
 - **Isolated kernel wins often vanish end to end** (three examples above). Probe on real shapes with weights larger than the L3,
   at the production thread count, then judge the whole model.
 - Every profile at context depth 0 hid the long-context cost that real Claude Code sessions (12-22K tokens) pay.
+- **Small batches at depth are too noisy for `llama-bench`**: single runs of 2-8-token batches at 16K spread about 30%. Timing
+  teacher-forced batches from a saved 16K prompt state was stable to a few percent.
+- **Background system processes.** One evening two macOS daemons kept about 1.2 of the 4 cores busy and every build, the old
+  one included, measured about 25% slow. Check `top` before trusting a slow result.
+- **One temperature-0 copy proves little.** With exact draft checks one of two function copies diverged after 476 characters
+  (a near-tie), while the sparse run copied both exactly; repeat or vary such tests before blaming a change.
 - **The machine drifts.** In one morning of back-to-back tests the Radeon's prompt speed fell from 56 to 25-32 tokens/s with
   identical code (no thermal limit recorded). Compare against the old build in the same session, not against old logs.
 

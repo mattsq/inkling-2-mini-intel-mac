@@ -40,6 +40,9 @@
 #   SPARSE     1 (default; new build): above 8,192 tokens of context, the 8 full-attention layers read the first block, the
 #                   last 1,024 positions and the best-matching older blocks (at least 20% of the context) instead of every
 #                   position: writing about 17% faster at 16K and 30% at 32K, a small accuracy cost (docs/RESULTS.md). 0: off.
+#   SPARSE_BATCH  1 (default; with SPARSE=1): drafted tokens are checked the same way (batches of 8-17 tokens above
+#                   8,192 tokens of context): checking drafts about 18% faster at 16K, a similar small accuracy cost
+#                   (docs/RESULTS.md). 0: drafts are checked exactly.
 #   NO_VISION  set to 1 to skip the image encoder and save about 0.6 GB of RAM
 #   OPEN_BROWSER  1 (default): open the chat page once the model is loaded. 0: don't.
 set -euo pipefail
@@ -61,6 +64,7 @@ LOOKUP="${LOOKUP:-1}"
 SUPERPAGES="${SUPERPAGES:-1}"
 PROMPT_CACHE="${PROMPT_CACHE:-1}"
 SPARSE="${SPARSE:-1}"
+SPARSE_BATCH="${SPARSE_BATCH:-1}"
 URL="http://127.0.0.1:${PORT}"
 
 NEW_SERVER="gpu/build/bin/llama-server"
@@ -158,8 +162,9 @@ fi
 
 if [ "$RUNTIME" = "new" ] && [ "$SPARSE" = "1" ]; then
   export GGML_FA_SPARSE=1
+  export GGML_FA_SPARSE_BATCH="$SPARSE_BATCH"
 else
-  unset GGML_FA_SPARSE
+  unset GGML_FA_SPARSE GGML_FA_SPARSE_BATCH
 fi
 
 if [ "$MODE" = "handover" ]; then

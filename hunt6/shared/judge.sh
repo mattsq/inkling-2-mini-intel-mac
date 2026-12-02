@@ -6,6 +6,8 @@
 #               batch 4 (4 threads), kld batch (prompts share these paths) and 6 rounds of pp2/pp4/pp8/pp16 -r 15 at 4 threads
 #   --depth N   also pp2/pp4/pp7 at context depth N (-r 3, 2 rounds; slow: each repetition first reads N tokens)
 #   --prompt    the change can reach prompt batches: adds kld batch and 4 rounds of pp512 -r 2 at 4 threads
+#   --ppdepth N prompt reading at context depth N (implies --prompt): 2 alternating rounds of pp512 -r 5 at 4 threads after N tokens
+#               (each run reads the N tokens once, then restores them for each repetition: about 6 minutes at N=8192, 11 at N=16384)
 #   --tgdepth N one-token writing at context depth N: 2 alternating rounds of tg32 -r 5 at 3 threads at depth N (llama-bench reads the
 #               N tokens once per run, then restores them for each repetition; about 10 minutes per run at N=16384)
 # Every step goes through the fair machine lock. Steps: scope and base checks, build, op tests, 4 alternating rounds of tg64 -r 5
@@ -13,8 +15,8 @@
 # The verdict line is also posted to the board as a RESULT. Keep a change only if: every gate passes, and the candidate is faster
 # in every round (or by more than the round-to-round spread) on the path it targets, and not slower elsewhere.
 . $HOME/inkling-2-mini/hunt6/shared/common.sh
-N=${1:?name}; OPS=${2:?ops or none}; shift 2; BATCH=0; DEPTH=0; PROMPT=0; TGDEPTH=0
-while [ $# -gt 0 ]; do case $1 in --batch) BATCH=1 ;; --prompt) PROMPT=1 ;; --depth) DEPTH=$2; shift ;; --tgdepth) TGDEPTH=$2; shift ;; *) echo "unknown option $1"; exit 2 ;; esac; shift; done
+N=${1:?name}; OPS=${2:?ops or none}; shift 2; BATCH=0; DEPTH=0; PROMPT=0; TGDEPTH=0; PPDEPTH=0
+while [ $# -gt 0 ]; do case $1 in --batch) BATCH=1 ;; --prompt) PROMPT=1 ;; --depth) DEPTH=$2; shift ;; --tgdepth) TGDEPTH=$2; shift ;; --ppdepth) PPDEPTH=$2; PROMPT=1; shift ;; *) echo "unknown option $1"; exit 2 ;; esac; shift; done
 LOG=$F/logs/judge-$N.txt; exec > >(tee $LOG) 2>&1
 echo "judge $N, $(date +%H:%M), agent $AGENT, base $(git -C $I/src rev-parse --short HEAD), head $(git -C $F/src rev-parse --short HEAD), uncommitted: $(git -C $F/src diff --stat HEAD | tail -1)"
 check_scope || exit 2; check_base || exit 2
@@ -89,5 +91,16 @@ if [ $PROMPT = 1 ]; then
     echo "prompt round $r: control $b | yours $n | $ch%"; pch="$pch $ch"; done
   psum="pp512 $(echo $pch | awk '{w=0; s=0; for (i=1;i<=NF;i++) {s+=$i; if ($i+0 > 0) w++} printf "%d/%d mean %+.1f%%", w, NF, s/NF}')"; echo "prompts: $psum"
 fi
-v="$N: gates $gates; writing $wins/4 mean $mean%"; [ -n "$tdsum" ] && v="$v; $tdsum"; [ -n "$psum" ] && v="$v; $psum"; [ -n "$bsum" ] && v="$v; $bsum"; v="$v (log hunt6/$AGENT/logs/judge-$N.txt)"
+qsum=""
+if [ "$PPDEPTH" -gt 0 ]; then
+  runenv; PD=(-m $M -fa 1 --poll 100 -lm none "${RUNDEV[@]}" -t 4 -p 512 -n 0 -d $PPDEPTH -r 5 -o json); qch=""
+  for r in 1 2; do o="base new"; [ $r = 2 ] && o="new base"; for w in $o; do
+    if [ $w = base ]; then $LK 1700 perl $S/run.pl $CB 1690 $CB/llama-bench "${PD[@]}" > $F/logs/judge-$N-pd-base-$r.json 2>/dev/null
+    else $LK 1700 $F/build/bin/llama-bench "${PD[@]}" > $F/logs/judge-$N-pd-new-$r.json 2>/dev/null; fi; done
+    b=$(med $F/logs/judge-$N-pd-base-$r.json); n=$(med $F/logs/judge-$N-pd-new-$r.json)
+    ch=$(python3 -c "import sys; print('%+.2f' % (100*(float(sys.argv[2])/float(sys.argv[1])-1)))" "$(echo $b | awk '{print $2}')" "$(echo $n | awk '{print $2}')" 2>/dev/null || echo nan)
+    echo "prompt at depth $PPDEPTH round $r: control $b | yours $n | $ch%"; qch="$qch $ch"; done
+  qsum="pp512@d$PPDEPTH $(echo $qch | awk '{w=0; s=0; for (i=1;i<=NF;i++) {s+=$i; if ($i+0 > 0) w++} printf "%d/%d mean %+.1f%%", w, NF, s/NF}')"; echo "prompts at depth: $qsum"
+fi
+v="$N: gates $gates; writing $wins/4 mean $mean%"; [ -n "$tdsum" ] && v="$v; $tdsum"; [ -n "$psum" ] && v="$v; $psum"; [ -n "$qsum" ] && v="$v; $qsum"; [ -n "$bsum" ] && v="$v; $bsum"; v="$v (log hunt6/$AGENT/logs/judge-$N.txt)"
 echo "verdict: $v"; post RESULT "$v"

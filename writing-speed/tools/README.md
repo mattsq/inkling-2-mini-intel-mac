@@ -13,6 +13,7 @@ build in `gpu/build/bin` unless `B=<bin dir>` is set.
 | `session_start_test.sh`, `capture_proxy.py` | how much of Claude Code's first request a new session re-reads; the proxy saves each request |
 | `replay_request.py` | send saved `/v1/messages` requests to the server again |
 | `longctx_bench.sh`, `longctx_bench.py` | writing speed at 256 to 65,536 tokens of context, with llama.cpp's own sources as the text; its own server on port 8093 with `run.sh`'s hybrid settings (`DEPTHS`, `SPARSE`, `KV`, and `BIN` instead of `B`) |
+| `copy_test.py URL SOURCE [--tokens N]` | draft-heavy writing at depth against a running server: reads about N tokens of a C++ file, then copies two of its functions at temperature 0; prints similarity, writing speed and drafts |
 
 The Claude Code tests need throwaway workspaces that are not part of this repository: `claude_code_ab.sh` expects a git repository
 at `~/agent-code` with a coding task in its README (it stashes and restores that workspace's changes), and `session_start_test.sh`

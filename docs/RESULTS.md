@@ -25,6 +25,7 @@ Expect different numbers elsewhere.
 | 29 | 7.99, then 8.1-8.25 | rounds 7 and 8 (patches 29-30, one-token streaming kernels) |
 | 30 | ~8.3 | round 9 (patch 31, batch kernels; writing level) |
 | Dec 2 | ~8.3 | round 12 (patch 34, sparse attention: faster only above 8,192 tokens of context) |
+| Dec 2 | ~8.3 | round 13 (patch 35: prompt attention and draft batches at depth; one-token writing unchanged) |
 
 The ceiling is about 9.3. At the live 3 threads, one-token weight streaming runs within a few percent of the memory limit.
 
@@ -69,10 +70,33 @@ same confidence as exact attention.
 - **Reused prompt states.** The server reuses cached prompt states. A test that reuses one for a second document, with different
   codes at the same positions, answered 10/10; it answered 3/5 when the cached block summaries were checked by position alone,
   which is why each block keeps a fingerprint of its keys.
-- **Not sped up:** prompt reading and draft-verification batches (prompt lookup) stay exact, so a Claude Code session gains less
-  than plain writing. CPU only (`MODE=gpu` is unaffected), F16 KV cache only. 64K was not measured with it.
+- **Not sped up by patch 34:** prompt reading and draft-verification batches (prompt lookup); patch 35 (below) speeds up both.
+  CPU only (`MODE=gpu` is unaffected), F16 KV cache only. 64K was not measured with it.
 - The KLD and hidden-code figures come from a llama.cpp tool written for this project (saved prompt states, then one teacher-forced
   token at a time); it is not part of the patch set.
+
+### Patch 35: prompts and drafted tokens at depth
+
+In the last measured Claude Code session (30 Nov, context 12-22K tokens) about a third of server time was spent reading prompts
+and about a third of written tokens came from accepted drafts, checked in batches of up to 17 tokens that read the whole context.
+
+- **Prompt reading** (exact; bit-identical output): `llama-bench` pp512, hybrid, 4 threads, two alternating rounds: 36.3 -> 36.8-36.9
+  tokens/s at depth 0 (+1.5%), 25.4-25.9 -> 27.4-27.8 at 16,384 tokens of context (+7-8%). The attention step alone is about 40%
+  faster at 16K.
+- **Draft batches at 16K**, ms per token from a saved 16K prompt state (CPU, 3 threads, two rounds), before / exact 9-17 path /
+  sparse batches (the default):
+
+  | Batch | Before | Exact (`SPARSE_BATCH=0`) | Sparse (default) | KLD, sparse (same top token) |
+  |---|---|---|---|---|
+  | 8 tokens | 91.8-98.5 | 89.8-95.5 | 84.2-87.4 | 0.0019 |
+  | 16 tokens | 75.0-82.1 | 71.5-76.5 | 67.2-67.6 | 0.0021 (99.6%) |
+  | 17 tokens (the server's usual) | 77.0-81.5 | 72.1-75.6 | 64.9-65.5 | 0.0023 (99.2%) |
+
+  Exact KLD at 17 tokens was 0.0009 (100%). Smaller batches only reuse a choice made in the last few steps; otherwise they stay exact.
+- **Through the server** (prompt lookup on, 16K tokens of context): copying a 992-token function from a 16K-token C++ file
+  (`writing-speed/tools/copy_test.py`) ran 10.5% faster with sparse batches on than off, with the same drafts (927 of about 1,200
+  accepted); both copies were exact with sparse batches on. A moved-codes test with prompt lookup answered 10/10. These server
+  runs happened while background macOS processes slowed every build by about 25%, so only the comparison counts.
 
 ## Claude Code on the local model
 
@@ -103,13 +127,13 @@ Every change was checked against the original model's outputs:
 
 - KL divergence of the next-token distribution on fixed text, one token at a time and in batches of 4, 16 and 512 tokens.
   Gate: mean KLD <= 0.003 and the same top token >= 98.5%. Live build: 0.001144 / 99.511% (1 token), 0.001475 / 99.511% (4),
-  0.002063 / 99.316% (16), 0.001105 / 98.824% (512).
+  0.001621 / 99.218% (16), 0.001105 / 98.824% (512).
 - Against the stock runtime, with `gpu-setup.sh`'s own test (the original model, llama.cpp's README, 1,024 tokens in batches of
   512, CPU only): mean KLD 0.0042 +- 0.0028, same top token 99.0% (fresh clone and live build alike, 1 Dec).
-- An undo check (draft rollback): 18/18 same top token, largest KLD 0.00606.
+- An undo check (draft rollback): 18/18 same top token, largest KLD 0.00678.
 - Repeatability: the same build gives the same output on every run at a fixed thread count.
 - End-to-end checks after every deploy: four quality prompts, two pictures, a 16,000-token document question and its follow-up.
-- Sparse attention (patch 34) is the one deliberate approximation: see Long contexts.
+- Sparse attention (patch 34, and patch 35 for drafted tokens) is the one deliberate approximation: see Long contexts.
 
 The lean model (`lean/lean-model.sh`, 15 GB against 17.6 GB) changes the attention and output-head precision. Against the original
 file it gave mean KLD 0.0122 and the same top token 98.4% of the time on 510 positions, and wrote 29% faster at the time.

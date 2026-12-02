@@ -4,8 +4,9 @@ M=$H/models/Inkling-2-Mini-UD-Q4_K_XL-lean-q4_k-im.gguf
 F=$PWD; export AGENT=${AGENT:-$(basename "$F")}
 LK=$S/run-locked.sh; mkdir -p "$F/logs"
 # files each agent may change (the judge refuses others; ask on the board for anything else). An entry ending in / allows every file
-# under it. Round 10 (30 Nov): codex (GPT-5.6-Sol, original work) owns all of ggml-cpu; agy runs an online survey and changes no code
-own_agy=''
+# under it. Round 13 (2 Dec): both agents may change ggml-cpu, split by function in their briefs (codex: sparse attention and the
+# 2-17-query attention path; agy: the prompt attention path); codex also tools/longkld
+own_agy='ggml/src/ggml-cpu/ tests/test-backend-ops.cpp'
 own_codex='ggml/src/ggml-cpu/ tests/test-backend-ops.cpp tools/longkld/ tools/CMakeLists.txt'
 cpu() { export GGML_BLAS_MIN_BATCH=1000000 GGML_MACOS_QOS=1 GGML_SUPERPAGES=1; unset GGML_OP_OFFLOAD_MIN_BATCH GGML_SCHED_NO_GPU_EXPAND LLAMA_GPU_OUTPUT LLAMA_GPU_LAYER_RANGE GGML_VK_MAX_NODES_PER_SUBMIT; }
 hyb() { cpu; export LLAMA_GPU_OUTPUT=1 GGML_OP_OFFLOAD_MIN_BATCH=1000000 GGML_SCHED_NO_GPU_EXPAND=2 GGML_VK_MAX_NODES_PER_SUBMIT=1000; }
