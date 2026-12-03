@@ -26,8 +26,10 @@ Expect different numbers elsewhere.
 | 30 | ~8.3 | round 9 (patch 31, batch kernels; writing level) |
 | Dec 2 | ~8.3 | round 12 (patch 34, sparse attention: faster only above 8,192 tokens of context) |
 | Dec 2 | ~8.3 | round 13 (patch 35: prompt attention and draft batches at depth; one-token writing unchanged) |
+| Dec 3-4 | 9.3-9.6 | round 14 (patch 36: prompt matmuls). One-token writing unchanged: the old build measured the same in each paired run (9.61 against 9.59-9.66 on 4 Dec); the rise since 2 Dec is not from the patches |
 
-The ceiling is about 9.3. At the live 3 threads, one-token weight streaming runs within a few percent of the memory limit.
+The estimated ceiling is about 9.3 (2.95 GB per token at 27.4 GB/s); the 3-4 Dec runs reached it on old and new builds alike, so
+the estimate is a little low. At the live 3 threads, one-token weight streaming runs within a few percent of the memory limit.
 
 ## Other paths (30 Nov, live build)
 
@@ -98,6 +100,29 @@ and about a third of written tokens came from accepted drafts, checked in batche
   accepted); both copies were exact with sparse batches on. A moved-codes test with prompt lookup answered 10/10. These server
   runs happened while background macOS processes slowed every build by about 25%, so only the comparison counts.
 
+### Patch 36: prompt matmuls
+
+In a CPU profile, reading a 512-token prompt at 4K of context spent about half its time in the NVFP4 expert matmuls; a kernel
+probe measured them at 190-203 G multiply-adds per second. Patch 36 (round 14) adds exact AVX2 kernels for batches of more than
+17 tokens: the NVFP4 experts (310-329 G multiply-adds per second), the Q4_K and IQ4_NL matmuls, Q8_K quantization and some
+fused gating steps. Output is the same as the build before it.
+
+- **`llama-bench` pp512**, hybrid, 4 threads, superpages off, alternating old and new builds:
+
+  | Context | Before | NVFP4 kernel only | Patch 36 |
+  |---|---|---|---|
+  | 0 | 38.9-41.6 | 51.4-51.9 | 54.2-56.9 |
+  | 16,384 | 31.3-31.4 | 37.5 | 39.1-39.5 |
+
+  In the deploy check (4 Dec) the old build read 41.6 tokens/s and the new one 56.3-56.9 (+36%).
+- **A real Claude Code session replayed**: the 15 requests of a recorded session (30 Nov, 9-22K tokens of context; not published),
+  sent at temperature 0 to a server with the live settings. Prompt reading 31.7-32.7 -> 40.7 tokens/s (+25-28%), writing level
+  (8.6-8.8), and all 15 replies identical to the old build's.
+- **Exactness**: logits equal the old build's at prompt batches of 24, 41, 85, 88, 89, 90 and 512 tokens. A first version
+  passed every quality gate (batches of 1, 4, 16 and 512 tokens) but summed the last 1-3 tokens of other batch sizes in a
+  different order (mean KLD 0.0001-0.0002 against the old build). Real prompts end in such batches: in the replay 5 of 15
+  replies diverged part-way. The fix is part of the patch.
+
 ## Claude Code on the local model
 
 Measured with Claude Code driving the server through `agent-test/claude-local.sh` (sandboxed, Read/Edit/Write/Bash only).
@@ -132,6 +157,7 @@ Every change was checked against the original model's outputs:
   512, CPU only): mean KLD 0.0042 +- 0.0028, same top token 99.0% (fresh clone and live build alike, 1 Dec).
 - An undo check (draft rollback): 18/18 same top token, largest KLD 0.00678.
 - Repeatability: the same build gives the same output on every run at a fixed thread count.
+- Exact kernel changes are also compared with the build before them at batch sizes that are not a multiple of 4 (patch 36).
 - End-to-end checks after every deploy: four quality prompts, two pictures, a 16,000-token document question and its follow-up.
 - Sparse attention (patch 34, and patch 35 for drafted tokens) is the one deliberate approximation: see Long contexts.
 

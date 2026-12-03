@@ -42,5 +42,8 @@ third. The scripts are in `hunt6/` (see `hunt6/README.md`); this page explains t
   finished it (patch 34).
 - **Two agents can share one file if the brief splits it by function.** In round 13 both changed the CPU attention code
   (Antigravity the prompt path, Codex the 2-17-query path and sparse attention); their commits merged cleanly (patch 35).
+- **Agents can't run the server here, so the orchestrator's replay is the last gate.** In round 14 a replay of real Claude Code
+  requests rejected a draft policy that a simulator favoured and caught a prompt kernel that every judge gate had passed; the
+  orchestrator bisected the kernel to one summation order and fixed it (patch 36).
 - **The orchestrator's end-to-end tests found the biggest wins** (the JSON tool-call drafting fix and the prompt disk cache):
   measuring the real workload (Claude Code sessions) beat profiling a benchmark.

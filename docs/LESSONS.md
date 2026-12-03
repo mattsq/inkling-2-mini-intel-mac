@@ -47,6 +47,13 @@ machine described in `docs/RESULTS.md`.
 - Prompt x8 column groups: +23-30% in an isolated probe, -3.3% in the real model (the L2 tiling already made the second pass cheap).
 - A fused 2-17-token NVFP4 expert block (three versions): every gate passed, no consistent win.
 - Shared gate/up activation prep (<0.1%), RMS norm, small fills and the recurrent convolution: already fast, under 1%.
+- **Quality gates at round batch sizes can miss a tail bug.** A prompt kernel passed every gate (batches of 1, 4, 16 and 512
+  tokens) but summed the last 1-3 tokens of other batch sizes in a different order. Replaying a real session at temperature 0
+  found it (5 of 15 replies diverged); comparing logits at batches of 41, 85, 89 and 90 tokens located it. Test an uneven
+  batch size too.
+- **Smarter prompt-lookup drafting at depth** (round 14): a policy that asks for longer matches above 8K tokens of context was
+  +6.7% in a simulator but +1% on a replay of real requests, inside the 2.2% noise; the simulator's rebuilt chat text made
+  lookup hits look more common than they are.
 
 ## Measuring
 

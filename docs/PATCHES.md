@@ -1,9 +1,9 @@
 # The patches
 
-The build is Unsloth's llama.cpp source tag `b12588-mix-c0c3de8` plus the 35 patches in `gpu/kit/patches/`, applied in the order
+The build is Unsloth's llama.cpp source tag `b12588-mix-c0c3de8` plus the 36 patches in `gpu/kit/patches/`, applied in the order
 listed in `gpu/gpu-setup.sh` (section 2). Counts are patch-file line counts, excluding the `---`/`+++` headers. "Coverage" says which
 checks reach the code: `test-backend-ops` cases, or only end-to-end checks (KL divergence against the original model, repeatability,
-and the server tests in `writing-speed/tools/`). Patches 1-26 were inventoried by an agent and recounted by hand on 27 Nov; 27-35 are
+and the server tests in `writing-speed/tools/`). Patches 1-26 were inventoried by an agent and recounted by hand on 27 Nov; 27-36 are
 the later rounds (see `docs/RESULTS.md` for what each gained).
 
 ## 1. `ggml-vulkan-pregen.patch`
@@ -146,6 +146,10 @@ Files: `ggml/src/ggml-cpu/CMakeLists.txt`, `ops.cpp`, `sparse-attn.cpp` (new), `
 
 Files: `ggml/src/ggml-cpu/fa-prompt-avx2.h` (new, +1336), `ggml-cpu.c` (+24), `ops.cpp` (+107/-43), `sparse-attn.cpp` (+74/-52) (+1541/-95). Round 13, three changes. (1) Antigravity: an exact AVX2 prompt attention kernel for batches of more than 17 queries (6x16 packed-panel QK and PV micro-kernels, tasks per KV head and query tile with work stealing, a bitset for the sliding-window mask, vectorised relative bias), called first in the tiled GQA path; `ggml-cpu.c` enlarges the work buffer for it. Bit-exact (0 ULP on all 12 Inkling attention shapes). (2) Codex: the exact small-batch GQA path extended from 8 to 17 queries, so 9-17-token draft batches no longer fall back to the generic path (`GGML_FA_SMALL_Q_17=0` restores the fallback); KV heads are split across threads. Changes rounding for 9-17-token batches; passes the gates. (3) Codex: patch 34's sparse attention for draft batches of 8-17 queries above 8,192 tokens of context (`GGML_FA_SPARSE_BATCH`, default 1 when `GGML_FA_SPARSE=1`; `GGML_FA_SPARSE_BATCH_MIN`, default 8), with a fresh block choice per batch and reuse of a recent choice for smaller batches. Approximate by design (`docs/RESULTS.md`, Long contexts). `run.sh` turns it on (`SPARSE_BATCH=1`).
 
+## 36. `hunt14-2026-12-03-prompt-matmuls.patch`
+
+Files: `ggml/src/ggml-cpu/nvfp4-prompt-avx2.h` (new, +343), `arch/x86/repack.cpp` (+357/-194), `repack.cpp` (+98/-18), `ggml-cpu.c` (+99/-16), `ops.cpp` (+122), `ops.h` (+1), `unary-ops.cpp` (+141) (+1161/-228). Round 14: exact kernels for batches of more than 17 tokens (prompt reading), three changes. (1) Antigravity: an AVX2 NVFP4 MUL_MAT_ID kernel that decodes each 6-row weight tile to int8 once and keeps it in L1, with a 6x1 micro-kernel that needs no horizontal adds and activations quantized in parallel by row: 310-329 G multiply-adds per second against 190-203, bit-identical (0 ULP on 76.86M outputs). (2) Antigravity: strip kernels for the Q4_K and IQ4_NL prompt matmuls, a faster Q8_K quantization, prompt MUL_MAT_ID batching and several fused steps in the loop-control and sigmoid gating code. (3) Orchestrator: the fused loop-control prompt path sums the last T % 4 tokens of a batch in the order of the path it replaces, so batches that are not a multiple of 4 tokens stay exact. No runtime environment variable. Check: MUL_MAT and MUL_MAT_ID cases in `test-backend-ops`; logits against the previous build at prompt batches of 24, 41, 85, 88, 89, 90 and 512 tokens; a temperature-0 server replay of a Claude Code session (15/15 identical replies).
+
 ## Summary
 
 | # | patch | files | +/- | env vars added | coverage |
@@ -185,3 +189,4 @@ Files: `ggml/src/ggml-cpu/fa-prompt-avx2.h` (new, +1336), `ggml-cpu.c` (+24), `o
 |33|hunt11-2026-11-30-prompt-disk-cache|1|+165/-0|LLAMA_PROMPT_DISK_CACHE (folder; unset = off)|server restart test|
 |34|hunt12-2026-12-01-sparse-attention|4|+738/-4|GGML_FA_SPARSE (1 = on), GGML_FA_SPARSE_BUDGET, _BUDGET_PCT, _WINDOW, _COARSE, _MIN_CTX, _RESCORE; diagnostics _PROFILE, _DEBUG, _ORACLE, _RANK_MAX, _LAYERS, _COVER_PCT, _NO_FINGERPRINT|FLASH_ATTN_EXT cases with it off; the sparse path only end to end (one-token KLD, needles, a server prompt-cache test)|
 |35|hunt13-2026-12-02-prompt-fa-draft-sparse|4|+1541/-95|GGML_FA_SPARSE_BATCH (1 = on with GGML_FA_SPARSE), GGML_FA_SPARSE_BATCH_MIN, GGML_FA_SMALL_Q_17 (0 = old path)|FLASH_ATTN_EXT and FLASH_ATTN_EXT_BANDED cases (exact parts); sparse batches only end to end (batch KLD, needles with prompt lookup, a copying test)|
+|36|hunt14-2026-12-03-prompt-matmuls|7|+1161/-228|-|MUL_MAT, MUL_MAT_ID; logits at uneven prompt batches; server replay|
