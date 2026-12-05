@@ -27,6 +27,7 @@ Expect different numbers elsewhere.
 | Dec 2 | ~8.3 | round 12 (patch 34, sparse attention: faster only above 8,192 tokens of context) |
 | Dec 2 | ~8.3 | round 13 (patch 35: prompt attention and draft batches at depth; one-token writing unchanged) |
 | Dec 3-4 | 9.3-9.6 | round 14 (patch 36: prompt matmuls). One-token writing unchanged: the old build measured the same in each paired run (9.61 against 9.59-9.66 on 4 Dec); the rise since 2 Dec is not from the patches |
+| Dec 5 | 9.0-9.5 | round 16 (patch 37: draft batches). One-token writing unchanged: 4 alternating rounds gave old 8.65-9.42, new 9.05-9.46 |
 
 The estimated ceiling is about 9.3 (2.95 GB per token at 27.4 GB/s); the 3-4 Dec runs reached it on old and new builds alike, so
 the estimate is a little low. At the live 3 threads, one-token weight streaming runs within a few percent of the memory limit.
@@ -123,6 +124,48 @@ fused gating steps. Output is the same as the build before it.
   different order (mean KLD 0.0001-0.0002 against the old build). Real prompts end in such batches: in the replay 5 of 15
   replies diverged part-way. The fix is part of the patch.
 
+### Patch 37: draft batches
+
+Prompt lookup drafts up to 16 tokens, and the server checks them in batches of 2-17 tokens. Patch 36's kernels and patch 35's
+tiled attention kernel only ran for batches of more than 17 tokens; that limit split the work between two agents and had never
+been measured. Patch 37 (rounds 15 and 16) brings the same kinds of kernels to draft batches: exact NVFP4 expert, Q4_K and
+IQ4_NL kernels and fused steps (Antigravity), a faster exact 4-query attention path, and the tiled attention kernel for 2-17
+queries (Codex).
+
+- **Attention probe** (one full-attention visit, 4 threads, ms): the tiled kernel against the small-batch path it replaces.
+
+  | Drafted tokens | 2 | 4 | 8 | 13 | 17 |
+  |---|---|---|---|---|---|
+  | 8,192 positions | 2.73 -> 2.23 | 3.89 -> 2.88 | 6.58 -> 3.97 | 9.94 -> 5.53 | 12.34 -> 6.68 |
+  | 16,384 positions | 5.24 -> 4.26 | 7.58 -> 5.40 | 12.84 -> 7.68 | 19.53 -> 10.58 | 24.10 -> 12.90 |
+
+  Above 8,192 tokens of context, batches of 8-17 normally use patch 35's sparse attention, so the tiled kernel only helps the
+  rest there. Teacher-forced batches from a saved 16K state: against the exact path, 4-17-token batches 7-17% faster;
+  against the live setting (sparse batches on), 4-token batches 7.8% faster, 8 level, 13 and 17 4-5% faster.
+- **`llama-bench` draft batches**, depth 0, hybrid, 4 threads, deploy check (new / old / new): pp4 17.86 / 16.17 / 18.38,
+  pp8 26.20 / 23.38 / 25.65, pp16 34.50 / 31.20 / 34.19 tokens/s (+10-12%). Prompt reading (pp512) and one-token writing level.
+- **The recorded Claude Code session replayed** (15 requests, 9-22K tokens of context, temperature 0, live settings):
+
+  | Build | Writing, all requests | Writing, the 11 requests with equal-length replies | Replies as the old build's |
+  |---|---|---|---|
+  | Before patch 37 | 8.59 | 8.97 | 15/15 |
+  | Exact parts only | 8.81 | 9.22 (+2.8%) | 15/15 |
+  | Patch 37 | 8.86 | 9.32 (+3.9%) | 10/15 |
+  | Patch 37, sparse batches off | 9.44 | 9.41 (+4.8%) | 9/15 |
+  | Patch 37, live after deploy (a later run of the same code) | 9.06 | 9.55 | 10/15 |
+
+  Prompt reading was level (40.8-41.6 tokens/s). Where replies differ the totals mislead: with sparse batches off one request
+  took a different path, a long edit that copied existing code at 12 tokens/s, and lifted that build's total to +10%. The
+  diverging replies were sensible alternatives (other tool calls, or a summary worded differently). The live build's replies
+  matched the tested build's 15/15; the same code measured 9.32 and 9.55 in two runs, so a few percent between runs is
+  noise. Sparse batches stay on: off was about 1% faster on equal-length requests and changed more
+  replies.
+- **Exactness**: everything except the tiled attention routing gives the same logits as the build before it at batches of 7
+  and 13 tokens. The tiled attention
+  kernel sums in a different order, which can change which experts the router picks: against the old build at 7-token batches
+  the mean KLD was 0.0011 and the largest 0.073. It passes the gates (16-token batches: mean KLD 0.0021, same top token 99.3%).
+  `GGML_FA_TILED_DRAFT=0` restores the old routing.
+
 ## Claude Code on the local model
 
 Measured with Claude Code driving the server through `agent-test/claude-local.sh` (sandboxed, Read/Edit/Write/Bash only).
@@ -151,15 +194,17 @@ Measured with Claude Code driving the server through `agent-test/claude-local.sh
 Every change was checked against the original model's outputs:
 
 - KL divergence of the next-token distribution on fixed text, one token at a time and in batches of 4, 16 and 512 tokens.
-  Gate: mean KLD <= 0.003 and the same top token >= 98.5%. Live build: 0.001144 / 99.511% (1 token), 0.001475 / 99.511% (4),
-  0.001621 / 99.218% (16), 0.001105 / 98.824% (512).
+  Gate: mean KLD <= 0.003 and the same top token >= 98.5%. Live build: 0.001144 / 99.511% (1 token), 0.001125 / 99.609% (4),
+  0.002063 / 99.316% (16), 0.001105 / 98.824% (512).
 - Against the stock runtime, with `gpu-setup.sh`'s own test (the original model, llama.cpp's README, 1,024 tokens in batches of
   512, CPU only): mean KLD 0.0042 +- 0.0028, same top token 99.0% (fresh clone and live build alike, 1 Dec).
-- An undo check (draft rollback): 18/18 same top token, largest KLD 0.00678.
+- An undo check (draft rollback): 18/18 same top token, largest KLD 0.00606.
 - Repeatability: the same build gives the same output on every run at a fixed thread count.
-- Exact kernel changes are also compared with the build before them at batch sizes that are not a multiple of 4 (patch 36).
+- Exact kernel changes are also compared with the build before them at batch sizes that are not a multiple of 4
+  (`hunt6/shared/exact-check.sh`, since patch 36).
 - End-to-end checks after every deploy: four quality prompts, two pictures, a 16,000-token document question and its follow-up.
 - Sparse attention (patch 34, and patch 35 for drafted tokens) is the one deliberate approximation: see Long contexts.
+  Patch 37's tiled attention for draft batches is exact arithmetic in a different order, so it rounds differently (see above).
 
 The lean model (`lean/lean-model.sh`, 15 GB against 17.6 GB) changes the attention and output-head precision. Against the original
 file it gave mean KLD 0.0122 and the same top token 98.4% of the time on 510 positions, and wrote 29% faster at the time.

@@ -3,9 +3,10 @@
 #   NAME   a label (logs/judge-NAME.txt)
 #   OPS    comma list for test-backend-ops on the CPU backend (MUL_MAT, MUL_MAT_ID, FLASH_ATTN_EXT, ...), or none
 #   --batch     the change can reach batches of 2-17 tokens (drafts) or prompts: adds kld small, the undo check, the repeat check at
-#               batch 4 (4 threads), kld batch (prompts share these paths) and 6 rounds of pp2/pp4/pp8/pp16 -r 15 at 4 threads
+#               batch 4 (4 threads), kld batch (prompts share these paths), exact-check batch (same output as the control at
+#               batches of 7 and 13) and 6 rounds of pp2/pp4/pp8/pp16 -r 15 at 4 threads
 #   --depth N   also pp2/pp4/pp7 at context depth N (-r 3, 2 rounds; slow: each repetition first reads N tokens)
-#   --prompt    the change can reach prompt batches: adds kld batch and 4 rounds of pp512 -r 2 at 4 threads
+#   --prompt    the change can reach prompt batches: adds kld batch, exact-check prompt and 4 rounds of pp512 -r 2 at 4 threads
 #   --ppdepth N prompt reading at context depth N (implies --prompt): 2 alternating rounds of pp512 -r 5 at 4 threads after N tokens
 #               (each run reads the N tokens once, then restores them for each repetition: about 6 minutes at N=8192, 11 at N=16384)
 #   --tgdepth N one-token writing at context depth N: 2 alternating rounds of tg32 -r 5 at 3 threads at depth N (llama-bench reads the
@@ -44,6 +45,7 @@ if [ $BATCH = 1 ]; then
   [ $PROMPT = 1 ] || { kb=$(bash $S/kld-check.sh batch); echo "$kb"; case "$kb" in *FAIL*) gates=FAIL ;; esac; }   # prompts share the multi-token paths (round 7)
   u=$(bash $S/undo-check.sh); echo "$u"; case "$u" in *"-> pass"*) ;; *) gates=FAIL ;; esac
   r4=$(bash $S/repeat-check.sh 4 4); echo "$r4"; case "$r4" in *"-> pass"*) ;; *) gates=FAIL ;; esac
+  ex=$(bash $S/exact-check.sh batch $CB); echo "$ex"; case "$ex" in *FAIL*) gates=FAIL ;; esac   # uneven batches (round 15)
   runenv; B=(-m $M -fa 1 --poll 100 -lm none "${RUNDEV[@]}" -t 4 -p 2,4,8,16 -n 0 -r 15 -o json)
   for r in 1 2 3 4 5 6; do o="base new"; [ $((r % 2)) = 0 ] && o="new base"; for w in $o; do
     if [ $w = base ]; then $LK 900 perl $S/run.pl $CB 890 $CB/llama-bench "${B[@]}" > $F/logs/judge-$N-pp-base-$r.json 2>/dev/null
@@ -82,6 +84,7 @@ fi
 psum=""
 if [ $PROMPT = 1 ]; then
   kb=$(bash $S/kld-check.sh batch); echo "$kb"; case "$kb" in *FAIL*) gates=FAIL ;; esac
+  ex=$(bash $S/exact-check.sh prompt $CB); echo "$ex"; case "$ex" in *FAIL*) gates=FAIL ;; esac   # uneven prompt batches (round 15)
   runenv; Q=(-m $M -fa 1 --poll 100 -lm none "${RUNDEV[@]}" -t 4 -p 512 -n 0 -r 2 -o json); pch=""
   for r in 1 2 3 4; do o="base new"; [ $((r % 2)) = 0 ] && o="new base"; for w in $o; do
     if [ $w = base ]; then $LK 900 perl $S/run.pl $CB 890 $CB/llama-bench "${Q[@]}" > $F/logs/judge-$N-p512-base-$r.json 2>/dev/null

@@ -12,7 +12,7 @@ checker `shared/rollback_check_live` with its text).
 | `shared/common.sh` | paths, per-agent file lists, helpers (`med`, `post`, scope and base checks) |
 | `shared/build.sh` | configure and build a Vulkan build of a folder's `src/` |
 | `shared/screen.sh`, `judge.sh` | quick screen and the full judge (op tests, alternating speed rounds, quality gates) |
-| `shared/kld-check.sh`, `repeat-check.sh`, `undo-check.sh` | the quality gates |
+| `shared/kld-check.sh`, `repeat-check.sh`, `undo-check.sh`, `exact-check.sh` | the quality gates (`exact-check.sh`: same output as the control at batch sizes that are not a multiple of 4) |
 | `shared/post.sh` | post one line to the board |
 | `shared/COMMON10.md` | the shared brief of round 10 (rules, judging, profile, what was tried) |
 | `coord-watch.sh` | the orchestrator's wait: returns on a board post, an agent stopping, or a heartbeat |

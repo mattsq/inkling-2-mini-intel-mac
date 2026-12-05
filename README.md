@@ -7,13 +7,15 @@ Developed and measured on a 2017 iMac: Intel Core i5-7500 (4 cores, AVX2), DDR4-
 
 | | Before | This repository |
 |---|---|---|
-| Writing, one token at a time | ~3.9 tokens/s (stock CPU runtime) | ~8.3 tokens/s; 9.3-9.6 in the 3-4 Dec runs |
+| Writing, one token at a time | ~3.9 tokens/s (stock CPU runtime) | ~8.3 tokens/s; 9.0-9.6 in the 3-5 Dec runs |
 | Reading a prompt (512 tokens) | 41.6 tokens/s (without patch 36) | 56.3-56.9 tokens/s |
 | Long code edit with prompt lookup | | ~14.5 tokens/s |
 | A long file rewritten by Claude Code's Write tool | 6.7 tokens/s (without patch 32) | 15.7 tokens/s |
 | Writing with 16K / 32K tokens of context | 6.2-6.4 / 4.6-5.3 tokens/s (without patch 34) | 7.2-7.4 / 6.6-6.9 tokens/s |
 | Reading a prompt (512 tokens) after 16K of context | 31.3-31.4 tokens/s (without patch 36) | 39.1-39.5 tokens/s |
-| Reading prompts in a replayed Claude Code session (9-22K tokens of context) | 31.7-32.7 tokens/s (without patch 36) | 40.7 tokens/s |
+| Reading prompts in a replayed Claude Code session (9-22K tokens of context) | 31.7-32.7 tokens/s (without patch 36) | 40.7-41.6 tokens/s |
+| Writing in the same replayed session (prompt lookup on) | 8.59 tokens/s (without patch 37) | 9.06 tokens/s |
+| Checking 4 / 8 / 16 drafted tokens | 16.2 / 23.4 / 31.2 tokens/s (without patch 37) | 17.9-18.4 / 25.7-26.2 / 34.2-34.5 tokens/s |
 | A small Claude Code coding task, end to end | 45 min (an early build, 23 Nov) | 27 min |
 
 Details, method and caveats: [docs/RESULTS.md](docs/RESULTS.md).
@@ -22,8 +24,8 @@ Details, method and caveats: [docs/RESULTS.md](docs/RESULTS.md).
 
 - **AVX2 kernels for this model**: NVFP4 expert weights (including a fused one-token expert block with streaming prefetch),
   Q4_K/IQ4_NL GEMV and GEMM, flash attention for Inkling 2's sliding-window and full-attention layers (with a tiled prompt
-  kernel, patch 35), exact prompt kernels for the NVFP4 experts and the Q4_K/IQ4_NL matmuls (patch 36), fast tanh and sigmoid,
-  and many fused operations. Most of the gain.
+  kernel, patch 35), exact prompt kernels for the NVFP4 experts and the Q4_K/IQ4_NL matmuls (patch 36), the same kinds of
+  kernels for 2-17-token draft batches (patch 37), fast tanh and sigmoid, and many fused operations. Most of the gain.
 - **Hybrid placement**: everything runs on the CPU except the output head, which runs on the Radeon through MoltenVK.
 - **Prompt lookup drafting** for edits, fixed for JSON tool calls (patch 32), and a **prompt disk cache** that keeps Claude
   Code's system prompt across server restarts (patch 33).
@@ -35,7 +37,7 @@ Details, method and caveats: [docs/RESULTS.md](docs/RESULTS.md).
   bytes are read per token.
 - A hand-over mode that reads long documents on the GPU with a second copy of the model.
 
-The 36 patches are described in [docs/PATCHES.md](docs/PATCHES.md); what didn't work is in [docs/LESSONS.md](docs/LESSONS.md).
+The 37 patches are described in [docs/PATCHES.md](docs/PATCHES.md); what didn't work is in [docs/LESSONS.md](docs/LESSONS.md).
 
 ## Requirements
 
@@ -64,7 +66,7 @@ checksums, and starts the stock build on the CPU. Stop it with Ctrl-C.
 bash ~/inkling-2-mini/gpu/gpu-setup.sh
 ```
 
-`gpu-setup.sh` downloads the same llama.cpp source, applies the 36 patches, builds it with Vulkan, runs the GPU and correctness
+`gpu-setup.sh` downloads the same llama.cpp source, applies the 37 patches, builds it with Vulkan, runs the GPU and correctness
 tests, and benchmarks it against the stock runtime: about 70 minutes on the test Mac, 6 of them building. Its report is
 `gpu/gpu-report.txt`; its benchmarks use the original model and plain settings, so they are slower than `run.sh` with the lean
 model. From then on `run.sh` uses the new build.
@@ -132,7 +134,7 @@ Expect a few minutes for the first request (Claude Code sends about 6,400 tokens
 | Path | Contents |
 |---|---|
 | `setup.sh`, `run.sh` | install and run |
-| `gpu/gpu-setup.sh`, `gpu/kit/patches/`, `gpu/inkling-vulkan-kit.tar.xz` | the patched build: 36 patches; MoltenVK 1.4.2, Vulkan and SPIR-V headers and pre-built shaders |
+| `gpu/gpu-setup.sh`, `gpu/kit/patches/`, `gpu/inkling-vulkan-kit.tar.xz` | the patched build: 37 patches; MoltenVK 1.4.2, Vulkan and SPIR-V headers and pre-built shaders |
 | `lean/` | the lean model recipe and its tensor-type lists |
 | `handover/` | the two-server hand-over proxy for long documents |
 | `agent-test/` | the sandboxed Claude Code launcher |

@@ -36,6 +36,8 @@ third. The scripts are in `hunt6/` (see `hunt6/README.md`); this page explains t
   turns cost a lot.
 - **Agents finish early or stop at quotas.** Briefs need a time plan, a "go deeper" fallback, and an instruction to keep the report
   current so partial work survives.
+  In round 16 Codex ran out in the middle of its judge with its change uncommitted; the orchestrator committed the working
+  tree, saved the patch, and checked it with the gates that had finished and a server replay (patch 37).
 - **Kernel probes mislead** unless they use real shapes, weights larger than the cache, and the production thread count.
 - **Prototypes need hardening.** Codex's sparse-attention prototype (round 12) passed its own tests, but its block budget was
   silently capped and its cache check missed rewritten positions, which a server test with moved codes exposed. The orchestrator

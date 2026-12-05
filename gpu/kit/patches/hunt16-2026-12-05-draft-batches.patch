@@ -1,0 +1,1061 @@
+diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
+index 5ecaa9c..cd50841 100644
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -2107,10 +2107,408 @@ void ggml_vec_dot_nvfp4_prep_draft_x8c(int n, float * GGML_RESTRICT s, const voi
+     );
+ }
+ 
++// Draft 2..6 column variants with interleaved 4 KiB-page-crossing T0 prefetch (+3888 B = 0xf30),
++// called only from nvfp4_ep (ne12 <= 17) when strictly inside expert bounds (0 ULP bit-identical).
++void ggml_vec_dot_nvfp4_prep_draft_x2c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    const int np = n / (2 * QK_NVFP4);
++    if (np == 0) { s[0] = s[1] = 0.0f; return; }
++    const uint8_t * x = (const uint8_t *) vx;
++    const uint8_t * x_end = x + (size_t) np * (2 * sizeof(block_nvfp4));
++    const void * cb = &ggml_nvfp4_xc_consts;
++    const uint8_t * p0 = (const uint8_t *) aux[0];
++    const uint8_t * p1 = (const uint8_t *) aux[1];
++    __asm__ __volatile__ (
++        "vxorps %%ymm0, %%ymm0, %%ymm0\n\t"
++        "vxorps %%ymm1, %%ymm1, %%ymm1\n\t"
++        "vmovdqa 0x40(%[cb]), %%ymm11\n\t"
++        "vmovdqa 0x00(%[cb]), %%ymm12\n\t"
++        ".p2align 4\n\t"
++        "1:\n\t"
++        "prefetcht0 0xf30(%[x])\n\t"
++        NVFP4_XC_DEC6()
++        NVFP4_XC_COL6("%[p0]", "%%ymm0")
++        NVFP4_XC_COL6("%[p1]", "%%ymm1")
++        "addq $0x48, %[x]\n\t"
++        "cmpq %[x_end], %[x]\n\t"
++        "jb 1b\n\t"
++        NVFP4_HSUM2_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "0x00")
++        : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1)
++        : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s)
++        : "ymm0", "ymm1", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "memory", "cc"
++    );
++}
++
++void ggml_vec_dot_nvfp4_prep_draft_x3c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    const int np = n / (2 * QK_NVFP4);
++    if (np == 0) { s[0] = s[1] = s[2] = 0.0f; return; }
++    const uint8_t * x = (const uint8_t *) vx;
++    const uint8_t * x_end = x + (size_t) np * (2 * sizeof(block_nvfp4));
++    const void * cb = &ggml_nvfp4_xc_consts;
++    const uint8_t * p0 = (const uint8_t *) aux[0];
++    const uint8_t * p1 = (const uint8_t *) aux[1];
++    const uint8_t * p2 = (const uint8_t *) aux[2];
++    __asm__ __volatile__ (
++        "vxorps %%ymm0, %%ymm0, %%ymm0\n\t"
++        "vxorps %%ymm1, %%ymm1, %%ymm1\n\t"
++        "vxorps %%ymm2, %%ymm2, %%ymm2\n\t"
++        "vmovdqa 0x40(%[cb]), %%ymm11\n\t"
++        "vmovdqa 0x00(%[cb]), %%ymm12\n\t"
++        ".p2align 4\n\t"
++        "1:\n\t"
++        "prefetcht0 0xf30(%[x])\n\t"
++        NVFP4_XC_DEC6()
++        NVFP4_XC_COL6("%[p0]", "%%ymm0")
++        NVFP4_XC_COL6("%[p1]", "%%ymm1")
++        NVFP4_XC_COL6("%[p2]", "%%ymm2")
++        "addq $0x48, %[x]\n\t"
++        "cmpq %[x_end], %[x]\n\t"
++        "jb 1b\n\t"
++        NVFP4_HSUM2_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "0x00")
++        NVFP4_HSUM1_STORE("%%ymm2", "%%xmm2", "0x08")
++        : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2)
++        : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s)
++        : "ymm0", "ymm1", "ymm2", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "memory", "cc"
++    );
++}
++
++void ggml_vec_dot_nvfp4_prep_draft_x4c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    const int np = n / (2 * QK_NVFP4);
++    if (np == 0) { for (int c = 0; c < 4; ++c) s[c] = 0.0f; return; }
++    const uint8_t * x = (const uint8_t *) vx;
++    const uint8_t * x_end = x + (size_t) np * (2 * sizeof(block_nvfp4));
++    const void * cb = &ggml_nvfp4_xc_consts;
++    const uint8_t * p0 = (const uint8_t *) aux[0];
++    const uint8_t * p1 = (const uint8_t *) aux[1];
++    const uint8_t * p2 = (const uint8_t *) aux[2];
++    const uint8_t * p3 = (const uint8_t *) aux[3];
++    __asm__ __volatile__ (
++        "vxorps %%ymm0, %%ymm0, %%ymm0\n\t"
++        "vxorps %%ymm1, %%ymm1, %%ymm1\n\t"
++        "vxorps %%ymm2, %%ymm2, %%ymm2\n\t"
++        "vxorps %%ymm3, %%ymm3, %%ymm3\n\t"
++        "vmovdqa 0x40(%[cb]), %%ymm11\n\t"
++        "vmovdqa 0x00(%[cb]), %%ymm12\n\t"
++        ".p2align 4\n\t"
++        "1:\n\t"
++        "prefetcht0 0xf30(%[x])\n\t"
++        NVFP4_XC_DEC6()
++        NVFP4_XC_COL6("%[p0]", "%%ymm0")
++        NVFP4_XC_COL6("%[p1]", "%%ymm1")
++        NVFP4_XC_COL6("%[p2]", "%%ymm2")
++        NVFP4_XC_COL6("%[p3]", "%%ymm3")
++        "addq $0x48, %[x]\n\t"
++        "cmpq %[x_end], %[x]\n\t"
++        "jb 1b\n\t"
++        NVFP4_HSUM4_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "%%ymm2", "%%xmm2", "%%ymm3", "%%xmm3", "0x00")
++        : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2), [p3] "+r"(p3)
++        : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s)
++        : "ymm0", "ymm1", "ymm2", "ymm3", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "memory", "cc"
++    );
++}
++
++void ggml_vec_dot_nvfp4_prep_draft_x5c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    const int np = n / (2 * QK_NVFP4);
++    if (np == 0) { for (int c = 0; c < 5; ++c) s[c] = 0.0f; return; }
++    const uint8_t * x = (const uint8_t *) vx;
++    const uint8_t * x_end = x + (size_t) np * (2 * sizeof(block_nvfp4));
++    const void * cb = &ggml_nvfp4_xc_consts;
++    const uint8_t * p0 = (const uint8_t *) aux[0];
++    const uint8_t * p1 = (const uint8_t *) aux[1];
++    const uint8_t * p2 = (const uint8_t *) aux[2];
++    const uint8_t * p3 = (const uint8_t *) aux[3];
++    const uint8_t * p4 = (const uint8_t *) aux[4];
++    __asm__ __volatile__ (
++        "vxorps %%ymm0, %%ymm0, %%ymm0\n\t"
++        "vxorps %%ymm1, %%ymm1, %%ymm1\n\t"
++        "vxorps %%ymm2, %%ymm2, %%ymm2\n\t"
++        "vxorps %%ymm3, %%ymm3, %%ymm3\n\t"
++        "vxorps %%ymm4, %%ymm4, %%ymm4\n\t"
++        "vmovdqa 0x40(%[cb]), %%ymm11\n\t"
++        "vmovdqa 0x00(%[cb]), %%ymm12\n\t"
++        ".p2align 4\n\t"
++        "1:\n\t"
++        "prefetcht0 0xf30(%[x])\n\t"
++        NVFP4_XC_DEC6()
++        NVFP4_XC_COL6("%[p0]", "%%ymm0")
++        NVFP4_XC_COL6("%[p1]", "%%ymm1")
++        NVFP4_XC_COL6("%[p2]", "%%ymm2")
++        NVFP4_XC_COL6("%[p3]", "%%ymm3")
++        NVFP4_XC_COL6("%[p4]", "%%ymm4")
++        "addq $0x48, %[x]\n\t"
++        "cmpq %[x_end], %[x]\n\t"
++        "jb 1b\n\t"
++        NVFP4_HSUM4_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "%%ymm2", "%%xmm2", "%%ymm3", "%%xmm3", "0x00")
++        NVFP4_HSUM1_STORE("%%ymm4", "%%xmm4", "0x10")
++        : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2), [p3] "+r"(p3), [p4] "+r"(p4)
++        : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s)
++        : "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "memory", "cc"
++    );
++}
++
++void ggml_vec_dot_nvfp4_prep_draft_x6c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    const int np = n / (2 * QK_NVFP4);
++    if (np == 0) { for (int c = 0; c < 6; ++c) s[c] = 0.0f; return; }
++    const uint8_t * x = (const uint8_t *) vx;
++    const uint8_t * x_end = x + (size_t) np * (2 * sizeof(block_nvfp4));
++    const void * cb = &ggml_nvfp4_xc_consts;
++    const uint8_t * p0 = (const uint8_t *) aux[0];
++    const uint8_t * p1 = (const uint8_t *) aux[1];
++    const uint8_t * p2 = (const uint8_t *) aux[2];
++    const uint8_t * p3 = (const uint8_t *) aux[3];
++    const uint8_t * p4 = (const uint8_t *) aux[4];
++    const uint8_t * p5 = (const uint8_t *) aux[5];
++    __asm__ __volatile__ (
++        "vxorps %%ymm0, %%ymm0, %%ymm0\n\t"
++        "vxorps %%ymm1, %%ymm1, %%ymm1\n\t"
++        "vxorps %%ymm2, %%ymm2, %%ymm2\n\t"
++        "vxorps %%ymm3, %%ymm3, %%ymm3\n\t"
++        "vxorps %%ymm4, %%ymm4, %%ymm4\n\t"
++        "vxorps %%ymm5, %%ymm5, %%ymm5\n\t"
++        "vmovdqa 0x40(%[cb]), %%ymm11\n\t"
++        "vmovdqa 0x00(%[cb]), %%ymm12\n\t"
++        ".p2align 4\n\t"
++        "1:\n\t"
++        "prefetcht0 0xf30(%[x])\n\t"
++        NVFP4_XC_DEC6()
++        NVFP4_XC_COL6("%[p0]", "%%ymm0")
++        NVFP4_XC_COL6("%[p1]", "%%ymm1")
++        NVFP4_XC_COL6("%[p2]", "%%ymm2")
++        NVFP4_XC_COL6("%[p3]", "%%ymm3")
++        NVFP4_XC_COL6("%[p4]", "%%ymm4")
++        NVFP4_XC_COL6("%[p5]", "%%ymm5")
++        "addq $0x48, %[x]\n\t"
++        "cmpq %[x_end], %[x]\n\t"
++        "jb 1b\n\t"
++        NVFP4_HSUM4_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "%%ymm2", "%%xmm2", "%%ymm3", "%%xmm3", "0x00")
++        NVFP4_HSUM2_STORE("%%ymm4", "%%xmm4", "%%ymm5", "%%xmm5", "0x10")
++        : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2), [p3] "+r"(p3), [p4] "+r"(p4), [p5] "+r"(p5)
++        : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s)
++        : "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "memory", "cc"
++    );
++}
++
++// Interleaved no-vphaddw draft 2..6 column kernels (0 ULP vs draft_x2c..x6c, row-looped + +3888B T0 prefetch)
++typedef struct {
++    int8_t  y[4][32];
++    int32_t corr[8];
++    float   dy[8];
++} ggml_nvfp4_il_pair;
++_Static_assert(sizeof(ggml_nvfp4_il_pair) == GGML_NVFP4_PREP_PAIR_SIZE, "ggml_nvfp4_il_pair must match GGML_NVFP4_PREP_PAIR_SIZE");
++
++bool ggml_nvfp4_prep_q8_0_il(int n, void * GGML_RESTRICT aux, const void * GGML_RESTRICT vy) {
++    const int nb = n / QK_NVFP4;
++    if (n % QK_NVFP4 != 0 || nb % 2 != 0 || nb / 2 > GGML_NVFP4_PREP_MAX_PAIRS) {
++        return false;
++    }
++    const int np = nb / 2;
++    const block_q8_0 * GGML_RESTRICT y = (const block_q8_0 *) vy;
++    ggml_nvfp4_il_pair * GGML_RESTRICT dst = (ggml_nvfp4_il_pair *) aux;
++    const __m256i c12    = _mm256_set1_epi8(12);
++    const __m256i ones16 = _mm256_set1_epi16(1);
++    const __m256  c128f  = _mm256_set1_ps(128.0f);
++    for (int ip = 0; ip < np; ++ip) {
++        const block_q8_0 * y0 = y + 4 * ip;
++        const __m256i v0 = _mm256_loadu_si256((const __m256i *) y0[0].qs);
++        const __m256i v1 = _mm256_loadu_si256((const __m256i *) y0[1].qs);
++        const __m256i v2 = _mm256_loadu_si256((const __m256i *) y0[2].qs);
++        const __m256i v3 = _mm256_loadu_si256((const __m256i *) y0[3].qs);
++        const __m256i a02 = _mm256_permute2x128_si256(v0, v1, 0x20);
++        const __m256i a13 = _mm256_permute2x128_si256(v0, v1, 0x31);
++        const __m256i b02 = _mm256_permute2x128_si256(v2, v3, 0x20);
++        const __m256i b13 = _mm256_permute2x128_si256(v2, v3, 0x31);
++        const __m256i t0 = _mm256_unpacklo_epi32(a02, a13);
++        const __m256i t1 = _mm256_unpackhi_epi32(a02, a13);
++        const __m256i t2 = _mm256_unpacklo_epi32(b02, b13);
++        const __m256i t3 = _mm256_unpackhi_epi32(b02, b13);
++        const __m256i Y0 = _mm256_unpacklo_epi64(t0, t2);
++        const __m256i Y1 = _mm256_unpackhi_epi64(t0, t2);
++        const __m256i Y2 = _mm256_unpacklo_epi64(t1, t3);
++        const __m256i Y3 = _mm256_unpackhi_epi64(t1, t3);
++        _mm256_storeu_si256((__m256i *) dst[ip].y[0], Y0);
++        _mm256_storeu_si256((__m256i *) dst[ip].y[1], Y1);
++        _mm256_storeu_si256((__m256i *) dst[ip].y[2], Y2);
++        _mm256_storeu_si256((__m256i *) dst[ip].y[3], Y3);
++        const __m256i s01 = _mm256_add_epi16(_mm256_maddubs_epi16(c12, Y0), _mm256_maddubs_epi16(c12, Y1));
++        const __m256i s23 = _mm256_add_epi16(_mm256_maddubs_epi16(c12, Y2), _mm256_maddubs_epi16(c12, Y3));
++        _mm256_storeu_si256((__m256i *) dst[ip].corr, _mm256_madd_epi16(_mm256_add_epi16(s01, s23), ones16));
++        const uint16_t d0 = y0[0].d, d1 = y0[1].d, d2 = y0[2].d, d3 = y0[3].d;
++        const __m128i dh = _mm_setr_epi16((short) d0, (short) d0, (short) d2, (short) d2,
++                                          (short) d1, (short) d1, (short) d3, (short) d3);
++        _mm256_storeu_ps(dst[ip].dy, _mm256_mul_ps(_mm256_cvtph_ps(dh), c128f));
++    }
++    return true;
++}
++
++#define NVFP4_IL_DEC6(PF_STR) \
++    PF_STR \
++    "vmovups 0x04(%[x]), %%ymm13\n\t" \
++    "vmovups 0x28(%[x]), %%ymm14\n\t" \
++    "vshufps $0x88, %%ymm14, %%ymm13, %%ymm15\n\t" \
++    "vshufps $0xdd, %%ymm14, %%ymm13, %%ymm14\n\t" \
++    "vpand 0x20(%[cb]), %%ymm15, %%ymm6\n\t" \
++    "vpand 0x20(%[cb]), %%ymm14, %%ymm7\n\t" \
++    "vpsrlw $4, %%ymm15, %%ymm15\n\t" \
++    "vpsrlw $4, %%ymm14, %%ymm14\n\t" \
++    "vpand 0x20(%[cb]), %%ymm15, %%ymm8\n\t" \
++    "vpand 0x20(%[cb]), %%ymm14, %%ymm9\n\t" \
++    "vpshufb %%ymm6, %%ymm12, %%ymm6\n\t" \
++    "vpshufb %%ymm7, %%ymm12, %%ymm7\n\t" \
++    "vpshufb %%ymm8, %%ymm12, %%ymm8\n\t" \
++    "vpshufb %%ymm9, %%ymm12, %%ymm9\n\t" \
++    "vmovd 0x00(%[x]), %%xmm10\n\t" \
++    "vmovd 0x24(%[x]), %%xmm13\n\t" \
++    "vpunpcklwd %%xmm13, %%xmm10, %%xmm10\n\t" \
++    "vpmovzxbw %%xmm10, %%xmm10\n\t" \
++    "vpcmpeqw 0x60(%[cb]), %%xmm10, %%xmm13\n\t" \
++    "vpand 0x60(%[cb]), %%xmm10, %%xmm10\n\t" \
++    "vpandn %%xmm10, %%xmm13, %%xmm10\n\t" \
++    "vpsllw $7, %%xmm10, %%xmm10\n\t" \
++    "vcvtph2ps %%xmm10, %%ymm10\n\t"
++
++#define NVFP4_IL_COL6(PTR, ACC) \
++    "vpmaddubsw 0x00(" PTR "), %%ymm6, %%ymm13\n\t" \
++    "vpmaddubsw 0x20(" PTR "), %%ymm7, %%ymm14\n\t" \
++    "vpaddw %%ymm14, %%ymm13, %%ymm13\n\t" \
++    "vpmaddubsw 0x40(" PTR "), %%ymm8, %%ymm14\n\t" \
++    "vpmaddubsw 0x60(" PTR "), %%ymm9, %%ymm15\n\t" \
++    "vpaddw %%ymm15, %%ymm14, %%ymm14\n\t" \
++    "vpaddw %%ymm14, %%ymm13, %%ymm13\n\t" \
++    "vpmaddwd %%ymm11, %%ymm13, %%ymm13\n\t" \
++    "vpsubd 0x80(" PTR "), %%ymm13, %%ymm13\n\t" \
++    "vcvtdq2ps %%ymm13, %%ymm13\n\t" \
++    "vmulps 0xa0(" PTR "), %%ymm10, %%ymm14\n\t" \
++    "vfmadd231ps %%ymm13, %%ymm14, " ACC "\n\t" \
++    "addq $0xc0, " PTR "\n\t"
++
++#define NVFP4_IL_RUN_FN(FN_NAME, PF_STR) \
++static void FN_NAME( \
++        int np, int nc, int64_t nr, float * const * GGML_RESTRICT dst_cols, int64_t dst_off, \
++        const char * GGML_RESTRICT base, size_t nb01, const void * const * aux) { \
++    const void * cb = &ggml_nvfp4_xc_consts; \
++    const size_t row_bytes = (size_t) np * (2 * sizeof(block_nvfp4)); \
++    if (nc == 2) { \
++        for (int64_t r = 0; r < nr; ++r) { \
++            const uint8_t * x = (const uint8_t *) (base + (size_t) r * nb01); \
++            const uint8_t * x_end = x + row_bytes; \
++            const uint8_t * p0 = (const uint8_t *) aux[0], * p1 = (const uint8_t *) aux[1]; \
++            float s[2]; \
++            __asm__ __volatile__ ( \
++                "vxorps %%ymm0, %%ymm0, %%ymm0\n\t" "vxorps %%ymm1, %%ymm1, %%ymm1\n\t" \
++                "vmovdqa 0x40(%[cb]), %%ymm11\n\t" "vmovdqa 0x00(%[cb]), %%ymm12\n\t" \
++                ".p2align 4\n\t" "1:\n\t" \
++                NVFP4_IL_DEC6(PF_STR) NVFP4_IL_COL6("%[p0]", "%%ymm0") NVFP4_IL_COL6("%[p1]", "%%ymm1") \
++                "addq $0x48, %[x]\n\t" "cmpq %[x_end], %[x]\n\t" "jb 1b\n\t" \
++                NVFP4_HSUM2_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "0x00") \
++                : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1) : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s) \
++                : "ymm0","ymm1","ymm6","ymm7","ymm8","ymm9","ymm10","ymm11","ymm12","ymm13","ymm14","ymm15","memory","cc"); \
++            dst_cols[0][dst_off + r] = s[0]; dst_cols[1][dst_off + r] = s[1]; \
++        } \
++    } else if (nc == 3) { \
++        for (int64_t r = 0; r < nr; ++r) { \
++            const uint8_t * x = (const uint8_t *) (base + (size_t) r * nb01); \
++            const uint8_t * x_end = x + row_bytes; \
++            const uint8_t * p0 = (const uint8_t *) aux[0], * p1 = (const uint8_t *) aux[1], * p2 = (const uint8_t *) aux[2]; \
++            float s[4]; \
++            __asm__ __volatile__ ( \
++                "vxorps %%ymm0, %%ymm0, %%ymm0\n\t" "vxorps %%ymm1, %%ymm1, %%ymm1\n\t" "vxorps %%ymm2, %%ymm2, %%ymm2\n\t" \
++                "vmovdqa 0x40(%[cb]), %%ymm11\n\t" "vmovdqa 0x00(%[cb]), %%ymm12\n\t" \
++                ".p2align 4\n\t" "1:\n\t" \
++                NVFP4_IL_DEC6(PF_STR) NVFP4_IL_COL6("%[p0]", "%%ymm0") NVFP4_IL_COL6("%[p1]", "%%ymm1") NVFP4_IL_COL6("%[p2]", "%%ymm2") \
++                "addq $0x48, %[x]\n\t" "cmpq %[x_end], %[x]\n\t" "jb 1b\n\t" \
++                NVFP4_HSUM2_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "0x00") \
++                NVFP4_HSUM1_STORE("%%ymm2", "%%xmm2", "0x08") \
++                : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2) : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s) \
++                : "ymm0","ymm1","ymm2","ymm6","ymm7","ymm8","ymm9","ymm10","ymm11","ymm12","ymm13","ymm14","ymm15","memory","cc"); \
++            dst_cols[0][dst_off + r] = s[0]; dst_cols[1][dst_off + r] = s[1]; dst_cols[2][dst_off + r] = s[2]; \
++        } \
++    } else if (nc == 4) { \
++        for (int64_t r = 0; r < nr; ++r) { \
++            const uint8_t * x = (const uint8_t *) (base + (size_t) r * nb01); \
++            const uint8_t * x_end = x + row_bytes; \
++            const uint8_t * p0 = (const uint8_t *) aux[0], * p1 = (const uint8_t *) aux[1], * p2 = (const uint8_t *) aux[2], * p3 = (const uint8_t *) aux[3]; \
++            float s[4]; \
++            __asm__ __volatile__ ( \
++                "vxorps %%ymm0, %%ymm0, %%ymm0\n\t" "vxorps %%ymm1, %%ymm1, %%ymm1\n\t" \
++                "vxorps %%ymm2, %%ymm2, %%ymm2\n\t" "vxorps %%ymm3, %%ymm3, %%ymm3\n\t" \
++                "vmovdqa 0x40(%[cb]), %%ymm11\n\t" "vmovdqa 0x00(%[cb]), %%ymm12\n\t" \
++                ".p2align 4\n\t" "1:\n\t" \
++                NVFP4_IL_DEC6(PF_STR) NVFP4_IL_COL6("%[p0]", "%%ymm0") NVFP4_IL_COL6("%[p1]", "%%ymm1") NVFP4_IL_COL6("%[p2]", "%%ymm2") NVFP4_IL_COL6("%[p3]", "%%ymm3") \
++                "addq $0x48, %[x]\n\t" "cmpq %[x_end], %[x]\n\t" "jb 1b\n\t" \
++                NVFP4_HSUM4_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "%%ymm2", "%%xmm2", "%%ymm3", "%%xmm3", "0x00") \
++                : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2), [p3] "+r"(p3) : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s) \
++                : "ymm0","ymm1","ymm2","ymm3","ymm6","ymm7","ymm8","ymm9","ymm10","ymm11","ymm12","ymm13","ymm14","ymm15","memory","cc"); \
++            dst_cols[0][dst_off + r] = s[0]; dst_cols[1][dst_off + r] = s[1]; dst_cols[2][dst_off + r] = s[2]; dst_cols[3][dst_off + r] = s[3]; \
++        } \
++    } else if (nc == 5) { \
++        for (int64_t r = 0; r < nr; ++r) { \
++            const uint8_t * x = (const uint8_t *) (base + (size_t) r * nb01); \
++            const uint8_t * x_end = x + row_bytes; \
++            const uint8_t * p0 = (const uint8_t *) aux[0], * p1 = (const uint8_t *) aux[1], * p2 = (const uint8_t *) aux[2], * p3 = (const uint8_t *) aux[3], * p4 = (const uint8_t *) aux[4]; \
++            float s[8]; \
++            __asm__ __volatile__ ( \
++                "vxorps %%ymm0, %%ymm0, %%ymm0\n\t" "vxorps %%ymm1, %%ymm1, %%ymm1\n\t" \
++                "vxorps %%ymm2, %%ymm2, %%ymm2\n\t" "vxorps %%ymm3, %%ymm3, %%ymm3\n\t" "vxorps %%ymm4, %%ymm4, %%ymm4\n\t" \
++                "vmovdqa 0x40(%[cb]), %%ymm11\n\t" "vmovdqa 0x00(%[cb]), %%ymm12\n\t" \
++                ".p2align 4\n\t" "1:\n\t" \
++                NVFP4_IL_DEC6(PF_STR) NVFP4_IL_COL6("%[p0]", "%%ymm0") NVFP4_IL_COL6("%[p1]", "%%ymm1") NVFP4_IL_COL6("%[p2]", "%%ymm2") NVFP4_IL_COL6("%[p3]", "%%ymm3") NVFP4_IL_COL6("%[p4]", "%%ymm4") \
++                "addq $0x48, %[x]\n\t" "cmpq %[x_end], %[x]\n\t" "jb 1b\n\t" \
++                NVFP4_HSUM4_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "%%ymm2", "%%xmm2", "%%ymm3", "%%xmm3", "0x00") \
++                NVFP4_HSUM1_STORE("%%ymm4", "%%xmm4", "0x10") \
++                : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2), [p3] "+r"(p3), [p4] "+r"(p4) : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s) \
++                : "ymm0","ymm1","ymm2","ymm3","ymm4","ymm6","ymm7","ymm8","ymm9","ymm10","ymm11","ymm12","ymm13","ymm14","ymm15","memory","cc"); \
++            for (int c = 0; c < 5; ++c) { dst_cols[c][dst_off + r] = s[c]; } \
++        } \
++    } else if (nc == 6) { \
++        for (int64_t r = 0; r < nr; ++r) { \
++            const uint8_t * x = (const uint8_t *) (base + (size_t) r * nb01); \
++            const uint8_t * x_end = x + row_bytes; \
++            const uint8_t * p0 = (const uint8_t *) aux[0], * p1 = (const uint8_t *) aux[1], * p2 = (const uint8_t *) aux[2], * p3 = (const uint8_t *) aux[3], * p4 = (const uint8_t *) aux[4], * p5 = (const uint8_t *) aux[5]; \
++            float s[8]; \
++            __asm__ __volatile__ ( \
++                "vxorps %%ymm0, %%ymm0, %%ymm0\n\t" "vxorps %%ymm1, %%ymm1, %%ymm1\n\t" \
++                "vxorps %%ymm2, %%ymm2, %%ymm2\n\t" "vxorps %%ymm3, %%ymm3, %%ymm3\n\t" \
++                "vxorps %%ymm4, %%ymm4, %%ymm4\n\t" "vxorps %%ymm5, %%ymm5, %%ymm5\n\t" \
++                "vmovdqa 0x40(%[cb]), %%ymm11\n\t" "vmovdqa 0x00(%[cb]), %%ymm12\n\t" \
++                ".p2align 4\n\t" "1:\n\t" \
++                NVFP4_IL_DEC6(PF_STR) NVFP4_IL_COL6("%[p0]", "%%ymm0") NVFP4_IL_COL6("%[p1]", "%%ymm1") NVFP4_IL_COL6("%[p2]", "%%ymm2") NVFP4_IL_COL6("%[p3]", "%%ymm3") NVFP4_IL_COL6("%[p4]", "%%ymm4") NVFP4_IL_COL6("%[p5]", "%%ymm5") \
++                "addq $0x48, %[x]\n\t" "cmpq %[x_end], %[x]\n\t" "jb 1b\n\t" \
++                NVFP4_HSUM4_STORE("%%ymm0", "%%xmm0", "%%ymm1", "%%xmm1", "%%ymm2", "%%xmm2", "%%ymm3", "%%xmm3", "0x00") \
++                NVFP4_HSUM2_STORE("%%ymm4", "%%xmm4", "%%ymm5", "%%xmm5", "0x10") \
++                : [x] "+r"(x), [p0] "+r"(p0), [p1] "+r"(p1), [p2] "+r"(p2), [p3] "+r"(p3), [p4] "+r"(p4), [p5] "+r"(p5) : [x_end] "r"(x_end), [cb] "r"(cb), [s] "r"(s) \
++                : "ymm0","ymm1","ymm2","ymm3","ymm4","ymm5","ymm6","ymm7","ymm8","ymm9","ymm10","ymm11","ymm12","ymm13","ymm14","ymm15","memory","cc"); \
++            for (int c = 0; c < 6; ++c) { dst_cols[c][dst_off + r] = s[c]; } \
++        } \
++    } \
++}
++
++NVFP4_IL_RUN_FN(ggml_vec_dot_nvfp4_il_draft_rows_pf_core, "prefetcht0 0xf30(%[x])\n\t")
++NVFP4_IL_RUN_FN(ggml_vec_dot_nvfp4_il_draft_rows_nopf_core, "")
++
++void ggml_vec_dot_nvfp4_il_draft_rows(int n, int nc, int64_t nr, float * const * GGML_RESTRICT dst_cols, int64_t dst_off, const void * GGML_RESTRICT vx, size_t nb01, int64_t n_pf_rows, const void * const * aux) {
++    const int np = n / (2 * QK_NVFP4);
++    if (np == 0 || nr <= 0) {
++        for (int c = 0; c < nc; ++c) {
++            memset(&dst_cols[c][dst_off], 0, (size_t) (nr > 0 ? nr : 0) * sizeof(float));
++        }
++        return;
++    }
++    const char * base = (const char *) vx;
++    const int64_t r_pf = (n_pf_rows <= 0) ? 0 : (n_pf_rows < nr ? n_pf_rows : nr);
++    if (r_pf > 0) {
++        ggml_vec_dot_nvfp4_il_draft_rows_pf_core(np, nc, r_pf, dst_cols, dst_off, base, nb01, aux);
++    }
++    if (r_pf < nr) {
++        ggml_vec_dot_nvfp4_il_draft_rows_nopf_core(np, nc, nr - r_pf, dst_cols, dst_off + r_pf, base + (size_t) r_pf * nb01, nb01, aux);
++    }
++}
++
+ #if defined(__clang__)
+ #pragma clang diagnostic pop
+ #endif
+ 
++#undef NVFP4_IL_DEC6
++#undef NVFP4_IL_COL6
++#undef NVFP4_IL_RUN_FN
+ #undef NVFP4_XC_COL6
+ #undef NVFP4_XC_DEC6
+ #undef NVFP4_XC_COL8_BASE
+@@ -2147,6 +2545,42 @@ void ggml_vec_dot_nvfp4_prep_draft_x7c(int n, float * GGML_RESTRICT s, const voi
+ void ggml_vec_dot_nvfp4_prep_draft_x8c(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
+     ggml_vec_dot_nvfp4_prep_x8c(n, s, vx, aux);
+ }
++
++void ggml_vec_dot_nvfp4_prep_draft_x2c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    ggml_vec_dot_nvfp4_prep_x2c(n, s, vx, aux);
++}
++
++void ggml_vec_dot_nvfp4_prep_draft_x3c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    ggml_vec_dot_nvfp4_prep_x3c(n, s, vx, aux);
++}
++
++void ggml_vec_dot_nvfp4_prep_draft_x4c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    ggml_vec_dot_nvfp4_prep_x4c(n, s, vx, aux);
++}
++
++void ggml_vec_dot_nvfp4_prep_draft_x5c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    ggml_vec_dot_nvfp4_prep_x5c(n, s, vx, aux);
++}
++
++void ggml_vec_dot_nvfp4_prep_draft_x6c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux) {
++    ggml_vec_dot_nvfp4_prep_x6c(n, s, vx, aux);
++}
++
++bool ggml_nvfp4_prep_q8_0_il(int n, void * GGML_RESTRICT aux, const void * GGML_RESTRICT vy) {
++    return ggml_nvfp4_prep_q8_0(n, aux, vy);
++}
++
++void ggml_vec_dot_nvfp4_il_draft_rows(int n, int nc, int64_t nr, float * const * GGML_RESTRICT dst_cols, int64_t dst_off, const void * GGML_RESTRICT vx, size_t nb01, int64_t n_pf_rows, const void * const * aux) {
++    GGML_UNUSED(n_pf_rows);
++    const char * base = (const char *) vx;
++    for (int64_t r = 0; r < nr; ++r) {
++        float s[8];
++        ggml_vec_dot_nvfp4_prep_xc(n, s, base + (size_t) r * nb01, aux, nc);
++        for (int c = 0; c < nc; ++c) {
++            dst_cols[c][dst_off + r] = s[c];
++        }
++    }
++}
+ #endif
+ #endif
+ 
+diff --git a/ggml/src/ggml-cpu/arch/x86/repack.cpp b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+index f42f027..2b127f9 100644
+--- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+@@ -431,7 +431,9 @@ static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t
+     int64_t b_nb = n / 32;
+ 
+     const block_tx8  * b_ptr_start = (const block_tx8  *)vx;
++    const block_tx8  * b_end       = b_ptr_start + (int64_t)(nc / 8) * b_nb;
+     const block_q8_0 * a_ptr_start = (const block_q8_0 *)vy;
++    constexpr int PF_BLKS_LUT = 18; // 18 * 144B = 2592B T0 prefetch (matches 1row_avx2)
+ 
+     // Process Q8_0 blocks three rows at a time when possible to cut weight loads and LUT decoding 3x
+     int64_t y = 0;
+@@ -448,6 +450,12 @@ static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t
+             __m256 acc_row2 = _mm256_setzero_ps();
+ 
+             for (int64_t b = 0; b < nb; b++) {
++                if (y == 0 && b_ptr + b + PF_BLKS_LUT < b_end) {
++                    const char * pf = (const char *)(b_ptr + b + PF_BLKS_LUT);
++                    _mm_prefetch(pf +   0, _MM_HINT_T0);
++                    _mm_prefetch(pf +  64, _MM_HINT_T0);
++                    _mm_prefetch(pf + 128, _MM_HINT_T0);
++                }
+                 const __m256i rhs_raw_vec_0123_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs));
+                 const __m256i rhs_raw_vec_4567_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs) + 1);
+                 const __m256i rhs_raw_vec_0123_1 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs) + 2);
+@@ -566,6 +574,12 @@ static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t
+             __m256 acc_row1 = _mm256_setzero_ps();
+ 
+             for (int64_t b = 0; b < nb; b++) {
++                if (y == 0 && b_ptr + b + PF_BLKS_LUT < b_end) {
++                    const char * pf = (const char *)(b_ptr + b + PF_BLKS_LUT);
++                    _mm_prefetch(pf +   0, _MM_HINT_T0);
++                    _mm_prefetch(pf +  64, _MM_HINT_T0);
++                    _mm_prefetch(pf + 128, _MM_HINT_T0);
++                }
+                 const __m256i rhs_raw_vec_0123_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs));
+                 const __m256i rhs_raw_vec_4567_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs) + 1);
+                 const __m256i rhs_raw_vec_0123_1 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs) + 2);
+@@ -1217,6 +1231,9 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t
+     const __m128i order_f16 = _mm_set_epi8(15, 14, 13, 12, 7, 6, 5, 4, 11, 10, 9, 8, 3, 2, 1, 0);
+ 
+     // Zero-spill vpbroadcastq 4-row AVX2 GEMM (works with repack.cpp's 64-col L2 tile for nr >= 4)
++    const block_tx8 * b_end_4r = b_ptr_start + (int64_t)(nc / 8) * b_nb;
++    const bool use_pf_4r = (nr <= 12);
++    constexpr int PF_BLKS_4R = 18; // 18 * 144B = 2592B T0 prefetch for draft nr=4,8,12
+     for (; y < nr / 4; y++) {
+         const block_q8_0x4 * a_ptr = a_ptr_start + (y * nb);
+ 
+@@ -1229,6 +1246,12 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t
+             __m256 acc3 = _mm256_setzero_ps();
+ 
+             for (int64_t b = 0; b < nb; b++) {
++                if (use_pf_4r && y == 0 && b_ptr + b + PF_BLKS_4R < b_end_4r) {
++                    const char * pf = (const char *)(b_ptr + b + PF_BLKS_4R);
++                    _mm_prefetch(pf +   0, _MM_HINT_T0);
++                    _mm_prefetch(pf +  64, _MM_HINT_T0);
++                    _mm_prefetch(pf + 128, _MM_HINT_T0);
++                }
+                 const auto * bq = b_ptr[b].qs;
+                 const int8_t * aq = a_ptr[b].qs;
+ 
+@@ -3097,9 +3120,9 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+         return _mm_set_epi32(u[3], u[2], u[1], u[0]);
+     };
+ 
+-    // Exact 0-ULP strip-outer prompt Q4_K GEMM (nr >= 24, nb <= 16; 1-20 token draft paths untouched)
++    // Exact 0-ULP strip-outer Q4_K GEMM (nr >= 12, nb <= 16; nr=4/8 stay on faster 4-row/8-row)
+ #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+-    if (y == 0 && xstart == 0 && nr >= 24 && nb >= 1 && nb <= 16 && (nr % 4) == 0 && (nc % 8) == 0) {
++    if (y == 0 && xstart == 0 && nr >= 12 && nb >= 1 && nb <= 16 && (nr % 4) == 0 && (nc % 8) == 0) {
+         struct alignas(64) q4k_strip_full_blk {
+             uint8_t q[4][2][4][2][32];
+             uint8_t sc[4][2][2][16];
+@@ -3108,9 +3131,15 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+             float   dm[8];
+         };
+         alignas(64) q4k_strip_full_blk wbuf[16];
++        const block_q4_Kx8 * w_end_sp = b_ptr_start + (int64_t)(nc / 8) * b_nb;
++        const bool use_pf_sp = (nr == 12); // nr>=16/pp512 stays no-pf (compute-bound, avoids L1D eviction)
++        constexpr int PF_BLKS_SP = 3;
+         for (int64_t x = 0; x < nc / 8; ++x) {
+             const block_q4_Kx8 * w = b_ptr_start + x * b_nb;
+             for (int b = 0; b < nb; ++b) {
++                const bool do_pf = use_pf_sp && (w + b + PF_BLKS_SP < w_end_sp);
++                const char * pf_blk = (const char *)(w + b + PF_BLKS_SP);
++                if (do_pf) { _mm_prefetch(pf_blk + 0, _MM_HINT_T0); _mm_prefetch(pf_blk + 64, _MM_HINT_T0); }
+                 for (int sb = 0; sb < 4; ++sb) {
+                     const __m128i sm0 = decode_sm(w[b].scales + sb * 24 +  0);
+                     const __m128i sm1 = decode_sm(w[b].scales + sb * 24 + 12);
+@@ -3122,6 +3151,7 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+                     _mm256_storeu_si256((__m256i *) wbuf[b].mins_ord[sb], _mm256_cvtepu8_epi16(_mm_shuffle_epi8(m_pairs, order_f16)));
+                     const uint8_t * wq = w[b].qs + sb * 256;
+                     for (int j = 0; j < 4; ++j) {
++                        if (do_pf) { _mm_prefetch(pf_blk + 128 + sb * 256 + j * 64, _MM_HINT_T0); }
+                         const __m256i r0 = _mm256_loadu_si256((const __m256i *)(wq + j * 64 +  0));
+                         const __m256i r1 = _mm256_loadu_si256((const __m256i *)(wq + j * 64 + 32));
+                         _mm256_storeu_si256((__m256i *) wbuf[b].q[sb][0][j][0], _mm256_and_si256(r0, m4b));
+@@ -3257,6 +3287,9 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ #endif
+ 
+     // Zero-spill vpbroadcastq 8-row AVX2 GEMM (2 x block_q8_Kx4 per pass)
++    const block_q4_Kx8 * w_end_q4k = b_ptr_start + (int64_t)(nc / 8) * b_nb;
++    const bool use_pf_q4k = (nr <= 12); // draft nr=4,8; nr>=16/pp512 unchanged
++    constexpr int PF_BLKS_Q4K = 3; // 3 * 1152B = 3456B 4 KiB-page-crossing T0 prefetch
+     for (; y + 2 <= nr / 4; y += 2) {
+         const block_q8_Kx4 * a0 = a_ptr_start + (y + 0) * nb;
+         const block_q8_Kx4 * a1 = a_ptr_start + (y + 1) * nb;
+@@ -3272,11 +3305,20 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+             }
+ 
+             for (int64_t b = 0; b < nb; b++) {
++                const bool do_pf = use_pf_q4k && (y == 0) && (w + b + PF_BLKS_Q4K < w_end_q4k);
++                const char * pf_blk = (const char *)(w + b + PF_BLKS_Q4K);
++                if (do_pf) { _mm_prefetch(pf_blk + 0, _MM_HINT_T0); _mm_prefetch(pf_blk + 64, _MM_HINT_T0); }
+                 alignas(32) __m256i sum_lo[8];
+                 alignas(32) __m256i sum_hi[8];
+                 alignas(32) __m256i sum_min[8];
+ 
+                 for (int sb = 0; sb < QK_K / 64; sb++) {
++                    if (do_pf) {
++                        _mm_prefetch(pf_blk + 128 + sb * 256 +   0, _MM_HINT_T0);
++                        _mm_prefetch(pf_blk + 128 + sb * 256 +  64, _MM_HINT_T0);
++                        _mm_prefetch(pf_blk + 128 + sb * 256 + 128, _MM_HINT_T0);
++                        _mm_prefetch(pf_blk + 128 + sb * 256 + 192, _MM_HINT_T0);
++                    }
+                     const __m128i sm0 = decode_sm(w[b].scales + sb * 24 +  0);
+                     const __m128i sm1 = decode_sm(w[b].scales + sb * 24 + 12);
+                     const uint8_t * wq  = w[b].qs + sb * 256;
+@@ -3401,6 +3443,9 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+             __m256 acc_min3 = _mm256_setzero_ps();
+ 
+             for (int64_t b = 0; b < nb; b++) {
++                const bool do_pf = use_pf_q4k && (y == 0) && (w + b + PF_BLKS_Q4K < w_end_q4k);
++                const char * pf_blk = (const char *)(w + b + PF_BLKS_Q4K);
++                if (do_pf) { _mm_prefetch(pf_blk + 0, _MM_HINT_T0); _mm_prefetch(pf_blk + 64, _MM_HINT_T0); }
+                 __m256i sum_lo0 = _mm256_setzero_si256(), sum_lo1 = _mm256_setzero_si256();
+                 __m256i sum_lo2 = _mm256_setzero_si256(), sum_lo3 = _mm256_setzero_si256();
+                 __m256i sum_hi0 = _mm256_setzero_si256(), sum_hi1 = _mm256_setzero_si256();
+@@ -3415,6 +3460,7 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ 
+                     // Cols 0..3: single weight load per j, both low & high nibbles in registers
+                     {
++                        if (do_pf) { _mm_prefetch(pf_blk + 128 + sb * 256 + 0, _MM_HINT_T0); _mm_prefetch(pf_blk + 128 + sb * 256 + 64, _MM_HINT_T0); }
+                         const __m256i qr0 = _mm256_loadu_si256((const __m256i *)(wq +   0));
+                         const __m256i ql0 = _mm256_and_si256(qr0, m4b);
+                         __m256i lo0 = _mm256_maddubs_epi16(ql0, _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)(aq +  0))));
+@@ -3451,6 +3497,7 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ 
+                     // Cols 4..7: single weight load per j, both low & high nibbles in registers
+                     {
++                        if (do_pf) { _mm_prefetch(pf_blk + 128 + sb * 256 + 128, _MM_HINT_T0); _mm_prefetch(pf_blk + 128 + sb * 256 + 192, _MM_HINT_T0); }
+                         const __m256i qr0 = _mm256_loadu_si256((const __m256i *)(wq +  32));
+                         const __m256i ql0 = _mm256_and_si256(qr0, m4b);
+                         __m256i lo0 = _mm256_maddubs_epi16(ql0, _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)(aq +  0))));
+@@ -3545,7 +3592,7 @@ void ggml_gemm_iq4_nl_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const
+ 
+ #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+         const int nb_iq4 = n / QK8_0;
+-        if (nr >= 24 && nb_iq4 >= 1 && nb_iq4 <= 64 && (nr % 4) == 0 && (nc % 8) == 0) {
++        if (nr >= 16 && nb_iq4 >= 1 && nb_iq4 <= 64 && (nr % 4) == 0 && (nc % 8) == 0) {
+             struct alignas(32) iq4_strip_blk {
+                 int8_t w[4][2][32];
+                 float  ds[8];
+diff --git a/ggml/src/ggml-cpu/fa-prompt-avx2.h b/ggml/src/ggml-cpu/fa-prompt-avx2.h
+index 610218b..fd0b99f 100644
+--- a/ggml/src/ggml-cpu/fa-prompt-avx2.h
++++ b/ggml/src/ggml-cpu/fa-prompt-avx2.h
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-// Exact AVX2+FMA+F16C tiled GQA prompt FlashAttention kernel (neq1 > 17).
++// Exact AVX2+FMA+F16C tiled GQA FlashAttention kernel.
+ // Preserves exact arithmetic order (128-term ascending FMA dot products, KV_TILE=64 online-softmax
+ // boundaries, exact ggml_v_expf polynomial & double horizontal sum accumulation) -> 0 ULP vs baseline.
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 76b4b88..e3cd830 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3121,6 +3121,7 @@ static void ggml_compute_forward_mul_mat_id_nvfp4_ep(
+         } else {
+             int64_t step = ((nr0 + n_splits - 1) / n_splits + l2_tile_rows - 1) / l2_tile_rows * l2_tile_rows;
+             if (step < 256) { step = 256; }
++            if (cne1 >= 7) { step = ((step + 5) / 6) * 6; }
+             for (int64_t r = 0; r < nr0 && n_tasks < EP_MAX_TASKS; r += step) {
+                 tasks[n_tasks].cur_a = cur_a;
+                 tasks[n_tasks].r0    = (int32_t) r;
+@@ -3150,10 +3151,25 @@ static void ggml_compute_forward_mul_mat_id_nvfp4_ep(
+     if (max_col_blk > MAX_COL_BLK) { max_col_blk = MAX_COL_BLK; }
+     if (max_col_blk < 1)           { max_col_blk = 1;           }
+ 
++    const int np = (int) (ne00 / (2 * QK_NVFP4));
++    const bool valid_pairs = (ne00 % (2 * QK_NVFP4) == 0 && np >= 1 && np <= GGML_NVFP4_PREP_MAX_PAIRS);
++    const size_t row_bytes = (size_t) (2 * np) * sizeof(block_nvfp4);
++    int64_t r_pf_end = 0;
++    if (valid_pairs && nb01 == row_bytes && row_bytes > 0) {
++        const size_t total_bytes = (size_t) nr0 * nb01;
++        const size_t margin = row_bytes + 3888 + 128;
++        if (total_bytes >= margin) {
++            r_pf_end = (int64_t) ((total_bytes - margin) / nb01) + 1;
++            if (r_pf_end > nr0) { r_pf_end = nr0; }
++        }
++    }
++
+     // Per-thread cache of prepped columns across consecutive row chunks of the same expert
+     int     cached_a = -1;
+     int64_t cached_blk = -1;
+     bool    cached_prep_ok = false;
++    bool    cached_use_wdec6 = false;
++    bool    cached_use_il = false;
+     const char * src1_cols[MAX_COL_BLK];
+     float      * dst_cols[MAX_COL_BLK];
+     const void * aux_ptrs[MAX_COL_BLK];
+@@ -3166,12 +3182,21 @@ static void ggml_compute_forward_mul_mat_id_nvfp4_ep(
+         const char * src0_cur = (const char *) src0->data + (size_t) cur_a * nb02;
+ 
+         // Process expert's columns in blocks of up to max_col_blk (48 for K<=2304):
+-        // prep each column ONCE, then tile rows in L2-resident blocks across up to 8-column groups.
++        // bit-exact 0 ULP vs baseline nvfp4_ep:
++        //   nb_c == 1: ggml_vec_dot_nvfp4_prep_rows (2-acc + 4 KiB-crossing T0 prefetch)
++        //   2..6:      ggml_vec_dot_nvfp4_il_draft_rows (interleaved no-vphaddw + row-looped +3888 T0 prefetch)
++        //   >= 7:      ggml_nvfp4_prompt_run_wdec6 on all nb_c cols (1-acc, matches draft_x7c..x8c)
+         for (int64_t ir1_blk = 0; ir1_blk < nr1; ir1_blk += max_col_blk) {
+             const int64_t nb_c = MIN((int64_t) max_col_blk, nr1 - ir1_blk);
+             bool prep_ok;
++            bool use_wdec6 = false;
++            const bool use_il = (nb_c >= 2 && nb_c <= 6 && valid_pairs);
++#if defined(GGML_CPU_HAS_NVFP4_PROMPT_AVX2)
++            use_wdec6 = (nb_c >= 7 && valid_pairs && np <= GGML_NVFP4_PROMPT_MAX_PAIRS &&
++                         pool_sz >= (size_t) nb_c * (size_t) np * sizeof(ggml_nvfp4_prompt_y_pair));
++#endif
+ 
+-            if (cur_a == cached_a && ir1_blk == cached_blk) {
++            if (cur_a == cached_a && ir1_blk == cached_blk && use_wdec6 == cached_use_wdec6 && use_il == cached_use_il) {
+                 prep_ok = cached_prep_ok;
+             } else {
+                 prep_ok = true;
+@@ -3183,15 +3208,38 @@ static void ggml_compute_forward_mul_mat_id_nvfp4_ep(
+                             ? (c11 + c12 * ne11) * row_size
+                             : (c11 * nb11 + c12 * nb12));
+                     dst_cols[c] = (float *) ((char *) dst->data + (rm.i1 * nb1 + c12 * nb2));
+-                    void * ap = aux_pool + (size_t) c * aux_stride;
+-                    if (!ggml_nvfp4_prep_q8_0((int) ne00, ap, src1_cols[c])) {
+-                        prep_ok = false;
++                    if (use_wdec6) {
++#if defined(GGML_CPU_HAS_NVFP4_PROMPT_AVX2)
++                        ggml_nvfp4_prompt_y_pair * y_base = (ggml_nvfp4_prompt_y_pair *) aux_pool;
++                        ggml_nvfp4_prompt_prep_y_u8(np, y_base + (size_t) c * (size_t) np, src1_cols[c]);
++#endif
++                    } else if (use_il) {
++                        void * ap = aux_pool + (size_t) c * aux_stride;
++                        if (!ggml_nvfp4_prep_q8_0_il((int) ne00, ap, src1_cols[c])) {
++                            prep_ok = false;
++                        }
++                        aux_ptrs[c] = ap;
++                    } else {
++                        void * ap = aux_pool + (size_t) c * aux_stride;
++                        if (!ggml_nvfp4_prep_q8_0((int) ne00, ap, src1_cols[c])) {
++                            prep_ok = false;
++                        }
++                        aux_ptrs[c] = ap;
+                     }
+-                    aux_ptrs[c] = ap;
+                 }
+-                cached_a       = cur_a;
+-                cached_blk     = ir1_blk;
+-                cached_prep_ok = prep_ok;
++                cached_a         = cur_a;
++                cached_blk       = ir1_blk;
++                cached_prep_ok   = prep_ok;
++                cached_use_wdec6 = use_wdec6;
++                cached_use_il    = use_il;
++            }
++
++            if (use_wdec6) {
++#if defined(GGML_CPU_HAS_NVFP4_PROMPT_AVX2)
++                ggml_nvfp4_prompt_run_wdec6(np, tk.r0, tk.r1, nb_c, src0_cur, nb01,
++                    (const ggml_nvfp4_prompt_y_pair *) aux_pool, dst_cols);
++                continue;
++#endif
+             }
+ 
+             if (!prep_ok) {
+@@ -3203,6 +3251,14 @@ static void ggml_compute_forward_mul_mat_id_nvfp4_ep(
+                 continue;
+             }
+ 
++            if (use_il) {
++                const int64_t n_pf = (r_pf_end > tk.r0) ? MIN(tk.r1, r_pf_end) - tk.r0 : 0;
++                ggml_vec_dot_nvfp4_il_draft_rows(
++                    (int) ne00, (int) nb_c, tk.r1 - tk.r0, dst_cols, tk.r0,
++                    src0_cur + (size_t) tk.r0 * nb01, nb01, n_pf, aux_ptrs);
++                continue;
++            }
++
+             const int64_t row_tile = (nb_c > 8) ? l2_tile_rows : (tk.r1 - tk.r0);
+             for (int64_t tr0 = tk.r0; tr0 < tk.r1; tr0 += row_tile) {
+                 const int64_t tr1 = MIN(tr0 + row_tile, tk.r1);
+@@ -3211,32 +3267,38 @@ static void ggml_compute_forward_mul_mat_id_nvfp4_ep(
+                     const int64_t nc  = (rem <= 8) ? rem : ((rem <= 16) ? ((rem + 1) / 2) : 8);
+ 
+                     if (nc == 1) {
+-                        float * pd = dst_cols[c0];
+-                        const void * ap = aux_ptrs[c0];
+-                        for (int64_t ir0 = tr0; ir0 < tr1; ++ir0) {
+-                            ggml_vec_dot_nvfp4_prep((int) ne00, &pd[ir0], src0_cur + ir0 * nb01, ap);
+-                        }
++                        ggml_vec_dot_nvfp4_prep_rows(
++                            (int) ne00, tr1 - tr0, &dst_cols[c0][tr0], 1.0f,
++                            src0_cur + (size_t) tr0 * nb01, nb01, src0_cur + (size_t) nr0 * nb01, aux_ptrs[c0]);
+                     } else {
+                         float tmp[8][16];
++                        const bool allow_pf = (c0 == 0 && r_pf_end > 0);
+                         for (int64_t iir0 = tr0; iir0 < tr1; iir0 += 16) {
+                             const int64_t n_rows = MIN(iir0 + 16, tr1) - iir0;
+                             for (int64_t r = 0; r < n_rows; ++r) {
+                                 float s8[8];
+-                                const void * vx = src0_cur + (iir0 + r) * nb01;
++                                const int64_t gr = iir0 + r;
++                                const void * vx = src0_cur + (size_t) gr * nb01;
++                                const bool do_pf = allow_pf && gr < r_pf_end;
+                                 if (nc == 8) {
+                                     ggml_vec_dot_nvfp4_prep_draft_x8c((int) ne00, s8, vx, &aux_ptrs[c0]);
+                                 } else if (nc == 7) {
+                                     ggml_vec_dot_nvfp4_prep_draft_x7c((int) ne00, s8, vx, &aux_ptrs[c0]);
+                                 } else if (nc == 6) {
+-                                    ggml_vec_dot_nvfp4_prep_draft_x6c((int) ne00, s8, vx, &aux_ptrs[c0]);
++                                    if (do_pf) { ggml_vec_dot_nvfp4_prep_draft_x6c_pf((int) ne00, s8, vx, &aux_ptrs[c0]); }
++                                    else       { ggml_vec_dot_nvfp4_prep_draft_x6c((int) ne00, s8, vx, &aux_ptrs[c0]); }
+                                 } else if (nc == 5) {
+-                                    ggml_vec_dot_nvfp4_prep_draft_x5c((int) ne00, s8, vx, &aux_ptrs[c0]);
++                                    if (do_pf) { ggml_vec_dot_nvfp4_prep_draft_x5c_pf((int) ne00, s8, vx, &aux_ptrs[c0]); }
++                                    else       { ggml_vec_dot_nvfp4_prep_draft_x5c((int) ne00, s8, vx, &aux_ptrs[c0]); }
+                                 } else if (nc == 4) {
+-                                    ggml_vec_dot_nvfp4_prep_draft_x4c((int) ne00, s8, vx, &aux_ptrs[c0]);
++                                    if (do_pf) { ggml_vec_dot_nvfp4_prep_draft_x4c_pf((int) ne00, s8, vx, &aux_ptrs[c0]); }
++                                    else       { ggml_vec_dot_nvfp4_prep_draft_x4c((int) ne00, s8, vx, &aux_ptrs[c0]); }
+                                 } else if (nc == 3) {
+-                                    ggml_vec_dot_nvfp4_prep_draft_x3c((int) ne00, s8, vx, &aux_ptrs[c0]);
++                                    if (do_pf) { ggml_vec_dot_nvfp4_prep_draft_x3c_pf((int) ne00, s8, vx, &aux_ptrs[c0]); }
++                                    else       { ggml_vec_dot_nvfp4_prep_draft_x3c((int) ne00, s8, vx, &aux_ptrs[c0]); }
+                                 } else {
+-                                    ggml_vec_dot_nvfp4_prep_draft_x2c((int) ne00, s8, vx, &aux_ptrs[c0]);
++                                    if (do_pf) { ggml_vec_dot_nvfp4_prep_draft_x2c_pf((int) ne00, s8, vx, &aux_ptrs[c0]); }
++                                    else       { ggml_vec_dot_nvfp4_prep_draft_x2c((int) ne00, s8, vx, &aux_ptrs[c0]); }
+                                 }
+                                 for (int64_t c = 0; c < nc; ++c) {
+                                     tmp[c][r] = s8[c];
+@@ -4996,9 +5058,9 @@ struct ggml_cplan ggml_graph_plan(
+                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
+                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + CACHE_LINE_SIZE_F32)*n_tasks;
+ 
+-                        // GQA-shared tiled flash attention scratch (neq1 > 17, neq3 == 1, 2 <= G <= 8):
+-                        // shares K_f32, V32, mask32 across G query heads in one KV head (prompts only).
+-                        if (neq1 > 17 && neq3 == 1 && nek2 > 0 && neq2 % nek2 == 0) {
++                        // GQA-shared tiled flash attention scratch (neq1 > 1, neq3 == 1, 2 <= G <= 8):
++                        // shares K_f32, V32, mask32 across G query heads in one KV head.
++                        if (neq1 > 1 && neq3 == 1 && nek2 > 0 && neq2 % nek2 == 0) {
+                             const int64_t G = neq2 / nek2;
+                             if (G > 1 && G <= 8) {
+                                 const size_t prefill_gqa = sizeof(float) * (size_t) n_tasks * (
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 10c9b4d..4f49fe7 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11410,7 +11410,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_decode_chunk(
+ static constexpr int64_t GGML_FA_GQA_MAX_NQ    = 17;
+ static constexpr int64_t GGML_FA_SMALL_Q_MIN_ACTIVE = 64; // visible KV slots; below this the original path is faster or equal
+ static constexpr int64_t GGML_FA_GQA_SMALL_Q_B = 32; // <= GGML_FA_TILE_KV (64); V32[32*128]=16KB fits in L1D
+-static constexpr int64_t GGML_FA_TILED_GQA_MIN_NQ = 18; // prompt-size batches only (> 17); drafts (2..17) stay on baseline
++static constexpr int64_t GGML_FA_TILED_GQA_MIN_NQ = 18;
+ 
+ #if defined(__AVX2__) && defined(__FMA__)
+ template <int R>
+@@ -11455,7 +11455,7 @@ static inline void ggml_fa_dot_rx1_f16_avx2(
+         const float * GGML_RESTRICT Q_base,
+         int64_t DK,
+         float * GGML_RESTRICT out) {
+-    static_assert(R >= 1 && R <= 9, "R in 1..9");
++    static_assert(R >= 1 && R <= 12, "R in 1..12");
+     const float * q[R];
+     __m256 acc[R];
+     for (int r = 0; r < R; ++r) {
+@@ -11470,7 +11470,8 @@ static inline void ggml_fa_dot_rx1_f16_avx2(
+         }
+     }
+     int r = 0;
+-    for (; r + 4 <= R; r += 4) {
++    const int r4 = R == 12 ? 8 : R;
++    for (; r + 4 <= r4; r += 4) {
+         ggml_fa_hsum4_avx2(acc[r + 0], acc[r + 1], acc[r + 2], acc[r + 3], out + r);
+     }
+     for (; r < R; ++r) {
+@@ -11733,9 +11734,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_small_q_chunk(
+                 const char * k_data = (const char *) k->data + (ic + b) * k->nb[1] + ik2 * k->nb[2];
+                 bool k_done = false;
+ #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+-                if (k->type == GGML_TYPE_F16 && M_head <= 9) {
++                if (k->type == GGML_TYPE_F16 && (M_head <= 9 || M_head == 12)) {
+                     const ggml_fp16_t * kp = (const ggml_fp16_t *) k_data;
+                     switch (M_head) {
++                        case 12: ggml_fa_dot_rx1_f16_avx2<12>(kp, Q_head, DK, scores); break;
+                         case 9: ggml_fa_dot_rx1_f16_avx2<9>(kp, Q_head, DK, scores); break;
+                         case 8: ggml_fa_dot_rx1_f16_avx2<8>(kp, Q_head, DK, scores); break;
+                         case 7: ggml_fa_dot_rx1_f16_avx2<7>(kp, Q_head, DK, scores); break;
+@@ -12116,15 +12118,20 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         const char * value = std::getenv("GGML_FA_SMALL_Q_17");
+         return value == nullptr || strcmp(value, "0") != 0;
+     }();
++    static const bool tiled_draft_enabled = [] {
++        const char * value = std::getenv("GGML_FA_TILED_DRAFT");
++        return value == nullptr || strcmp(value, "0") != 0;
++    }();
+     const bool small_q_17_fast = small_q_17_enabled && small_q_gqa_compatible && neq1 > 8 &&
+             sq_n_active >= GGML_FA_SMALL_Q_MIN_ACTIVE && sq_per_thread_sparse <= tiled_per_thread;
++    float max_bias = 0.0f;
++    memcpy(&max_bias, (float *) dst->op_params + 1, sizeof(float));
++    const ggml_tensor * mask = dst->src[3];
++    const bool tiled_draft_gqa_fast = tiled_draft_enabled && small_q_gqa_compatible &&
++            (mask == nullptr || mask->ne[2] == 1) && max_bias == 0.0f;
+     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_fast && q->type == GGML_TYPE_F32 && nek1 >= 128;
+ 
+     if (decode_gqa_fast) {
+-        const ggml_tensor * mask = dst->src[3];
+-        float max_bias = 0.0f;
+-        memcpy(&max_bias, (float *) dst->op_params + 1, sizeof(float));
+-
+         int64_t ic_min = 0;
+         int64_t ic_max = nek1;
+         if (mask != nullptr && mask->ne[2] == 1 && max_bias == 0.0f) {
+@@ -12198,7 +12205,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+             ggml_barrier(params->threadpool);
+             ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size, n_active);
+         }
+-    } else if (small_q_gqa_fast || small_q_17_fast || sparse_small_q.n_blocks > 0) {
++    } else if (tiled_draft_gqa_fast || small_q_gqa_fast || small_q_17_fast || sparse_small_q.n_blocks > 0) {
+         const int64_t ic_min = sq_ic_min;
+         const int64_t ic_max = sq_ic_max;
+         const int64_t n_active = ic_max - ic_min;
+@@ -12225,6 +12232,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+                     params, dst, ik2_start, ik2_end, ic_min, ic_max, thread_scratch, nullptr, 0, 1,
+                     sparse_small_q.blocks, 0, sparse_small_q.n_blocks, sparse_small_q.block_size);
+             }
++        } else if (tiled_draft_gqa_fast) {
++            ggml_compute_forward_flash_attn_ext_tiled_gqa(params, dst, rel_w, rel_r);
++            return;
+         } else if (small_q_17_fast) {
+             thread_scratch = (float *) params->wdata + (size_t) ith * sq_per_thread;
+             const int64_t ik2_start = nek2 * ith / nth;
+@@ -12310,7 +12320,6 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         ggml_barrier(params->threadpool);
+         ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size, nek1);
+     } else {
+-        const ggml_tensor * mask = dst->src[3];
+         bool use_tiled = !use_ref && (rel == nullptr || kv_rows == nullptr) &&
+                                (q->type == GGML_TYPE_F32 &&
+                                 kv_is_fast &&
+@@ -12324,9 +12333,6 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         use_tiled &= (DV % f32_epr == 0);
+ #endif
+         if (use_tiled && neq1 >= GGML_FA_TILED_GQA_MIN_NQ) {
+-            float max_bias = 0.0f;
+-            memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+-
+             const bool use_tiled_gqa = neq3 == 1 && nek2 > 0 && v->ne[2] == nek2 &&
+                                        k->ne[3] == 1 && v->ne[3] == 1 &&
+                                        neq2 % nek2 == 0 &&
+diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
+index 3b8ee6e..4b41497 100644
+--- a/ggml/src/ggml-cpu/quants.h
++++ b/ggml/src/ggml-cpu/quants.h
+@@ -74,6 +74,13 @@ void ggml_vec_dot_nvfp4_prep_draft_x5c(int n, float * GGML_RESTRICT s, const voi
+ void ggml_vec_dot_nvfp4_prep_draft_x6c(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux);
+ void ggml_vec_dot_nvfp4_prep_draft_x7c(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux);
+ void ggml_vec_dot_nvfp4_prep_draft_x8c(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux);
++void ggml_vec_dot_nvfp4_prep_draft_x2c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux);
++void ggml_vec_dot_nvfp4_prep_draft_x3c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux);
++void ggml_vec_dot_nvfp4_prep_draft_x4c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux);
++void ggml_vec_dot_nvfp4_prep_draft_x5c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux);
++void ggml_vec_dot_nvfp4_prep_draft_x6c_pf(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * aux);
++bool ggml_nvfp4_prep_q8_0_il(int n, void * GGML_RESTRICT aux, const void * GGML_RESTRICT vy);
++void ggml_vec_dot_nvfp4_il_draft_rows(int n, int nc, int64_t nr, float * const * GGML_RESTRICT dst_cols, int64_t dst_off, const void * GGML_RESTRICT vx, size_t nb01, int64_t n_pf_rows, const void * const * aux);
+ #endif
+ 
+ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 8b847d3..3739344 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -4762,12 +4762,31 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+             char * data_ptr  = (char *) src1->data + i12 * nb12;
+             char * wdata_ptr = wdata + i12 * nbw2;
+ 
+-            for (int64_t i11 = ith * 4; i11 < ne11 - ne11 % 4; i11 += nth * 4) {
+-                ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
+-                                                            (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
++            const int64_t i11_processed = ne11 - ne11 % 4;
++            if (!params->use_ref && ne12 == 1 && ne11 >= 4 && ne11 <= 17 && bs <= 256 && nb >= nth) {
++                // Draft batch (4 <= ne11 <= 17): balance across all nth threads via (group, block)
++                float buf[4 * 256];
++                const int64_t n_groups = i11_processed / 4;
++                const int64_t total_gb = n_groups * nb;
++                const int64_t gb0 = (ith * total_gb) / nth;
++                const int64_t gb1 = ((ith + 1) * total_gb) / nth;
++                for (int64_t gb = gb0; gb < gb1; ++gb) {
++                    const int64_t g   = gb / nb;
++                    const int64_t b   = gb - g * nb;
++                    const int64_t i11 = g * 4;
++                    for (int r = 0; r < 4; ++r) {
++                        const float * src_r = (const float *) (data_ptr + (i11 + r) * nb11) + b * bs;
++                        memcpy(buf + r * bs, src_r, (size_t) bs * sizeof(float));
++                    }
++                    ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>(buf, (void *) (wdata_ptr + i11 * nbw1 + b * (4 * ts)), 4, bs);
++                }
++            } else {
++                for (int64_t i11 = ith * 4; i11 < i11_processed; i11 += nth * 4) {
++                    ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
++                                                                (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
++                }
+             }
+ 
+-            const int64_t i11_processed = ne11 - ne11 % 4;
+             const int64_t n_rem = ne11 - i11_processed;
+             if (!params->use_ref && ne12 == 1 && n_rem > 0 && n_rem < nth && nb >= nth) {
+                 const int64_t b_start = (ith * nb) / nth;
+@@ -4824,6 +4843,49 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+                     from_float(buf, (void *) (wdata + i11 * nbw1 + b * ts), bs);
+                 }
+             }
++        } else if (ne11 >= 4 && ne11 <= 17 && bs <= 256) {
++            // Draft batch path (4 <= ne11 <= 17): block-parallel L1D sigmoid*mul -> 4-row quantize
++            // (eliminates mul_node DRAM traffic & balances all threads even when ne11/4 < nth; 0-ULP bit-exact)
++            alignas(32) float buf[4 * 256];
++            const size_t inter_blk_bytes = 4 * ts;
++            const int64_t n_grp  = ne11 / 4;
++            const int64_t tot_gb = n_grp * nb;
++            const int64_t t0 = (ith * tot_gb) / nth;
++            const int64_t t1 = ((ith + 1) * tot_gb) / nth;
++            for (int64_t t = t0; t < t1; ++t) {
++                const int64_t i11 = (t / nb) * 4;
++                const int64_t b   = t % nb;
++                const int64_t off = b * bs;
++                for (int r = 0; r < 4; ++r) {
++                    const float * pg = (const float *) ((const char *) gate->data  + (i11 + r) * gate->nb[1]);
++                    const float * po = (const float *) ((const char *) other->data + (i11 + r) * other->nb[1]);
++                    ggml_cpu_sigmoid_mul_f32_row(pg + off, po + off, buf + r * bs, bs);
++                }
++                ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>(buf, (void *) (wdata + i11 * nbw1 + b * inter_blk_bytes), 4, bs);
++            }
++            const int64_t i11_processed = n_grp * 4;
++            const int64_t n_rem = ne11 - i11_processed;
++            if (n_rem > 0 && n_rem < nth && nb >= nth) {
++                const int64_t b_start = (ith * nb) / nth;
++                const int64_t b_end   = ((ith + 1) * nb) / nth;
++                for (int64_t i11 = i11_processed; i11 < ne11; ++i11) {
++                    const float * pg = (const float *) ((const char *) gate->data  + i11 * gate->nb[1]);
++                    const float * po = (const float *) ((const char *) other->data + i11 * other->nb[1]);
++                    for (int64_t b = b_start; b < b_end; ++b) {
++                        ggml_cpu_sigmoid_mul_f32_row(pg + b * bs, po + b * bs, buf, bs);
++                        from_float(buf, (void *) (wdata + i11 * nbw1 + b * ts), bs);
++                    }
++                }
++            } else {
++                for (int64_t i11 = i11_processed + ith; i11 < ne11; i11 += nth) {
++                    const float * pg = (const float *) ((const char *) gate->data  + i11 * gate->nb[1]);
++                    const float * po = (const float *) ((const char *) other->data + i11 * other->nb[1]);
++                    for (int64_t b = 0; b < nb; ++b) {
++                        ggml_cpu_sigmoid_mul_f32_row(pg + b * bs, po + b * bs, buf, bs);
++                        from_float(buf, (void *) (wdata + i11 * nbw1 + b * ts), bs);
++                    }
++                }
++            }
+         } else if (ne11 > 17 && bs <= 256) {
+             // Prompt path (ne11 > 17): fuse sigmoid*mul -> 4-row L1D buffer -> quantize block-by-block
+             // (eliminates DRAM write/read of dead mul_node, 0-ULP bit-exact; 1-17 paths untouched)
+diff --git a/ggml/src/ggml-cpu/unary-ops.cpp b/ggml/src/ggml-cpu/unary-ops.cpp
+index 764be39..90a1852 100644
+--- a/ggml/src/ggml-cpu/unary-ops.cpp
++++ b/ggml/src/ggml-cpu/unary-ops.cpp
+@@ -633,7 +633,7 @@ static inline __m128 unary_dot4_f16_k64_pf(
+ static inline void unary_mat_f16_k64_8rows_tile(
+         const char * w_base, size_t w_nb1, int64_t ir0,
+         const char * h_base, size_t h_nb1, int64_t t0, int64_t nt,
+-        float out[16][8]) {
++        float out[20][8]) {
+     for (int r = 0; r < 8; ++r) {
+         const ggml_fp16_t * x = (const ggml_fp16_t *) (w_base + (ir0 + r) * w_nb1);
+         const __m256 a0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (x +  0)));
+@@ -973,10 +973,10 @@ void ggml_compute_forward_loop_control_f16_fused(
+         const char * h_base = (const char *) h->data;
+         const size_t h_nb1  = h->nb[1];
+         for (; ir0 + 8 <= r1; ir0 += 8) {
+-            for (int64_t t0 = 0; t0 < T; t0 += 16) {
+-                const int64_t nt = MIN((int64_t) 16, T - t0);
+-                float gbuf[16][8];
+-                float fbuf[16][8];
++            for (int64_t t0 = 0; t0 < T; t0 += 20) {
++                const int64_t nt = MIN((int64_t) 20, T - t0);
++                float gbuf[20][8];
++                float fbuf[20][8];
+                 unary_mat_f16_k64_8rows_tile(wg_base, wg_nb1, ir0, h_base, h_nb1, t0, nt, gbuf);
+                 unary_mat_f16_k64_8rows_tile(wf_base, wf_nb1, ir0, h_base, h_nb1, t0, nt, fbuf);
+                 for (int64_t t = 0; t < nt; ++t) {

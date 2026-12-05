@@ -4,9 +4,10 @@ M=$H/models/Inkling-2-Mini-UD-Q4_K_XL-lean-q4_k-im.gguf
 F=$PWD; export AGENT=${AGENT:-$(basename "$F")}
 LK=$S/run-locked.sh; mkdir -p "$F/logs"
 # files each agent may change (the judge refuses others; ask on the board for anything else). An entry ending in / allows every file
-# under it. Round 14 (3 Dec): agy owns ggml-cpu (prompt matmuls); codex owns prompt-lookup drafting in common/ and its own tools
+# under it. Round 15 (4 Dec): both own ggml-cpu, split by function in COMMON15.md (agy: batches of more than 17 tokens; codex: 1-17
+# tokens); codex also tools/longkld
 own_agy='ggml/src/ggml-cpu/ tests/test-backend-ops.cpp'
-own_codex='common/speculative.cpp common/speculative.h common/ngram-map.cpp common/ngram-map.h tools/longkld/ tools/specbench/ tools/CMakeLists.txt'
+own_codex='ggml/src/ggml-cpu/ tests/test-backend-ops.cpp tools/longkld/ tools/CMakeLists.txt'
 # superpages are off for hunt runs: since the 2 Dec restart they are granted, and each superpage load evicts the cached model and
 # re-reads it from disk (about 2 minutes); HUNT_SUPERPAGES=1 turns them back on
 cpu() { export GGML_BLAS_MIN_BATCH=1000000 GGML_MACOS_QOS=1 GGML_SUPERPAGES=${HUNT_SUPERPAGES:-0}; unset GGML_OP_OFFLOAD_MIN_BATCH GGML_SCHED_NO_GPU_EXPAND LLAMA_GPU_OUTPUT LLAMA_GPU_LAYER_RANGE GGML_VK_MAX_NODES_PER_SUBMIT; }

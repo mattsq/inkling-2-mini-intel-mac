@@ -54,6 +54,13 @@ machine described in `docs/RESULTS.md`.
 - **Smarter prompt-lookup drafting at depth** (round 14): a policy that asks for longer matches above 8K tokens of context was
   +6.7% in a simulator but +1% on a replay of real requests, inside the 2.2% noise; the simulator's rebuilt chat text made
   lookup hits look more common than they are.
+- **A limit that splits work between agents is not a measurement.** For three rounds the prompt kernels ran only above 17
+  tokens, because that line divided the work between two agents. Timed on 2-17 queries, the tiled attention kernel was 1.2-1.9
+  times faster than the path drafts used, and the matmul kernels with lower row limits made draft checks 10-12% faster (patch
+  37).
+- **Averaged gates can hide large single-position changes.** The tiled attention kernel for draft batches passed every KLD gate
+  (mean 0.0021 at 16-token batches), but at 7-token batches its largest KLD against the old build was 0.073, and 5 of 15
+  replayed replies diverged. Report the maximum as well as the mean.
 
 ## Measuring
 
@@ -70,6 +77,9 @@ machine described in `docs/RESULTS.md`.
   (a near-tie), while the sparse run copied both exactly; repeat or vary such tests before blaming a change.
 - **The machine drifts.** In one morning of back-to-back tests the Radeon's prompt speed fell from 56 to 25-32 tokens/s with
   identical code (no thermal limit recorded). Compare against the old build in the same session, not against old logs.
+- **Replay totals mislead when replies differ.** In one replay a build's writing total was 10% up because a single diverging
+  reply was a long edit that copied existing code, which prompt lookup drafts well. On the requests whose replies kept the same
+  length the gain was 5%. Compare like with like.
 
 ## Elsewhere
 
